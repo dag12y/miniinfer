@@ -55,7 +55,7 @@ def test_suite_continues_after_a_candidate_gate_failure(tmp_path, monkeypatch):
             dest.mkdir(parents=True)
             for phase in ("fresh", "warm"):
                 suite.write(dest / f"{phase}.json", {
-                    "ttft_p99_s": 1.2, "output_tok_s": 450 if arm == "scheduler" else 400,
+                    "ttft_p99_s": 1.2, "output_tok_s": 450 if arm == "o1" else 400,
                     "peak_vram_mib": 8000,
                 })
                 suite.write(dest / f"dev-{phase}.json", {"accuracy": 0.48})
@@ -67,9 +67,10 @@ def test_suite_continues_after_a_candidate_gate_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(suite, "invoke", invoke)
     out = tmp_path / "results"
     suite.suite(SimpleNamespace(output=out, base=tmp_path, previous=[], model_dir=str(model),
-                               minutes=55, mirror=None))
+                               minutes=240, mirror=None))
     summary = suite.load(out / "summary.json")
     assert summary["status"] == "complete"
-    assert summary["recommendation"] == "scheduler"
+    assert summary["recommendation"] == "o1"
     assert ("screen", "graphs") not in seen
-    assert ("profile", "control") in seen and ("profile", "scheduler") in seen
+    assert ("profile", "control") in seen and ("profile", "o1") in seen
+    assert ("submission", "o1") in seen

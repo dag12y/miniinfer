@@ -1,4 +1,4 @@
-"""Supervised single-T4 qualification and selection using the stock harness."""
+"""Supervised dual-T4 qualification and selection using the stock harness."""
 
 import argparse
 import csv
@@ -24,27 +24,30 @@ MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 URL = "http://127.0.0.1:8000"
 TTFT_LIMIT = 1.5
 ACCURACY_TOLERANCE = 0.04
+O1 = {}
 PROJECTIONS = {"fused_qkv": True, "fused_mlp": True}
-SCHEDULE = {"prefill_chunk_size": 256}
 NORMS = {"fused_norm": True}
 GRAPHS = {"cuda_graphs": True}
 ARMS = {
-    "control": {},
+    "control": {"decode_kv": "gather"},
+    "o1": O1,
+    "norm": NORMS,
     "projections": PROJECTIONS,
     "graphs": GRAPHS,
-    "scheduler": SCHEDULE,
-    "norm": NORMS,
-    "combined": PROJECTIONS | GRAPHS | SCHEDULE | NORMS,
+    "combined": NORMS | PROJECTIONS | GRAPHS,
 }
-TIMEOUT = {"environment": 60, "reference": 600, "gate": 150, "screen": 170, "full": 450, "profile": 180}
+TIMEOUT = {"environment": 60, "reference": 600, "gate": 300, "screen": 240, "full": 900,
+           "profile": 240, "submission": 900}
 
 
 def flags(arm):
-    result = ["--decode-kv", "view"]
+    result = []
     for name, value in ARMS[arm].items():
         result.append("--" + name.replace("_", "-"))
         if value is not True:
             result.append(str(value))
+    if arm != "control":
+        result += ["--decode-kv", "view"]
     return result
 
 
@@ -108,7 +111,7 @@ def server(model, arm, log_path):
     import httpx
 
     command = [sys.executable, "-m", "miniinfer.cli", "serve", "--model-dir", model,
-               "--model-name", MODEL, "--devices", "cuda:0", *flags(arm)]
+               "--model-name", MODEL, "--devices", "cuda:0,cuda:1", *flags(arm)]
     with log_path.open("w") as log:
         with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                               env=dict(os.environ, MINIINFER_TOKEN_AUDIT="1")) as proc:
@@ -160,7 +163,7 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
     with kr.collect_gpu_telemetry(dest / f"{phase}-gpu.csv"), capture_rows(bench) as calls:
         metrics = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=warmup)
     rows = calls[-1]
-    replicas = kr.replica_metrics(URL, 1)
+    replicas = kr.replica_metrics(URL, 2)
     kr.check_completions(replicas, expected)
     if len(rows) != len(workload) or any(not row["out_tokens"] for row in rows):
         raise RuntimeError("Incomplete timed workload")
@@ -168,25 +171,38 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
         for p in (50, 95, 99):
             metrics.setdefault(f"{key}_p{p}_{unit}",
                                float(np.percentile([row[key] for row in rows], p)) * scale)
-    replica = replicas[0]
-    audit = replica.pop("token_audit")[-len(workload):]
-    if len(audit) != len(workload):
+    audit = []
+    next_previous = {}
+    for i, replica in enumerate(replicas):
+        sequence = replica.pop("token_audit")
+        start = len(previous.get(i, {}).get("token_audit", []))
+        audit.extend(sequence[start:])
+        next_previous[i] = {"token_audit": sequence, "graph_replay_steps": replica.get("graph_replay_steps", 0),
+                            "graph_fallback_steps": replica.get("graph_fallback_steps", 0),
+                            "completed": replica.get("completed", 0)}
+    if len(audit) != len(workload) + warmup:
         raise RuntimeError("Incomplete token audit")
     write(dest / f"{phase}-token-audit.json", audit)
-    replay, fallback = (replica.get(key, 0) - previous.get(key, 0)
-                        for key in ("graph_replay_steps", "graph_fallback_steps"))
+    replay = sum(replica.get("graph_replay_steps", 0) - previous.get(i, {}).get("graph_replay_steps", 0)
+                 for i, replica in enumerate(replicas))
+    fallback = sum(replica.get("graph_fallback_steps", 0) - previous.get(i, {}).get("graph_fallback_steps", 0)
+                   for i, replica in enumerate(replicas))
+    counts = [replica.get("completed", 0) - previous.get(i, {}).get("completed", 0)
+              for i, replica in enumerate(replicas)]
     metrics.update(replicas=replicas, request_failures=0, graph_replay_steps=replay,
-                   graph_fallback_steps=fallback, graph_hit_rate=replay / max(1, replay + fallback))
+                   graph_fallback_steps=fallback, graph_hit_rate=replay / max(1, replay + fallback),
+                   replica_utilization={str(i): count / max(1, sum(counts))
+                                        for i, count in enumerate(counts)})
     write(dest / f"{phase}.json", metrics)
     write(dest / f"{phase}-requests.json", [
         {k: v for k, v in row.items() if k != "text"} |
         {"text_sha256": hashlib.sha256(row["text"].encode()).hexdigest()} for row in rows
     ])
     if arm in ("graphs", "combined") and (
-        replica.get("graph_failure") or replay <= fallback
+        any(replica.get("graph_failure") for replica in replicas) or replay <= fallback
     ):
         raise RuntimeError("The workload did not sustain CUDA graph replay")
-    return replica
+    return next_previous
 
 
 def run_benchmark(bench, kr, model, arm, dest, workload, dev, screening):
@@ -208,12 +224,20 @@ def run_benchmark(bench, kr, model, arm, dest, workload, dev, screening):
     if screening:
         return
     with server(model, arm, dest / "dev-server.log"):
+        previous_audits = {}
         for idx, phase in enumerate(("fresh", "warm"), 1):
             with capture_rows(bench) as calls:
                 predictions = bench.run_answers(URL, MODEL, [row["question"] for row in dev])
-            replicas = kr.replica_metrics(URL, 1)
+            replicas = kr.replica_metrics(URL, 2)
             kr.check_completions(replicas, idx * len(dev))
-            write(dest / f"dev-{phase}-token-audit.json", replicas[0]["token_audit"][-len(dev):])
+            audit = []
+            for i, replica in enumerate(replicas):
+                sequence = replica.get("token_audit", [])
+                audit.extend(sequence[len(previous_audits.get(i, [])):])
+                previous_audits[i] = sequence
+            if len(audit) != len(dev):
+                raise RuntimeError("Incomplete dev token audit")
+            write(dest / f"dev-{phase}-token-audit.json", audit)
             result = score(bench, dev, predictions)
             for row, raw in zip(result["rows"], calls[-1], strict=True):
                 row["output_tokens"] = raw["out_tokens"]
@@ -260,26 +284,32 @@ def worker(stage, arm, base, model, out, suffix):
     if stage == "environment":
         colab.OUT = out
         colab.check_port()
-        colab.probe()
-        write(out / "environment.json", hardware_info())
+        hardware = hardware_info()
+        devices = hardware["cuda_devices"]
+        if len(devices) != 2 or any(device["capability"] != [7, 5] or "T4" not in device["name"]
+                                    for device in devices):
+            raise RuntimeError(f"Expected two Tesla T4 devices (SM 7.5), found {devices}")
+        write(out / "environment.json", hardware)
         write(out / "packages.json", {key: importlib.metadata.version(key) for key in
                                       ("torch", "transformers", "safetensors", "fastapi", "uvicorn",
                                        "huggingface-hub", "httpx", "numpy", "pytest")})
         return
     if stage == "gate":
         colab.OUT = kr.OUT = out / arm
-        test_env = dict(os.environ, MINIINFER_FINAL_MODEL=model,
+        test_env = dict(os.environ, MINIINFER_FINAL_MODEL=model, MINIINFER_MODEL_PATH=model,
                         MINIINFER_FINAL_OPTIONS=json.dumps(ARMS[arm]),
                         MINIINFER_FINAL_CONTROL=str(out / "control/gate.pt"),
                         MINIINFER_FINAL_GATE=str(out / arm / "gate.pt"),
                         O2_PARITY_REPORT=str(out / arm / "component.json"),
                         O1_PARITY_REPORT=str(out / arm / "o1-parity.json"))
         colab.gpu_test(kr, "candidate", ["tests/test_final_gpu.py"], test_env)
-        if arm == "control":
+        if arm in ("o1", "control"):
             colab.gpu_test(kr, "o1", ["tests/test_o1_parity.py"], test_env)
-        if arm in ("graphs", "projections"):
-            selection = "graph_replay" if arm == "graphs" else "fused_checkpoint"
+        if arm in ("graphs", "combined"):
+            selection = "graph_replay"
             colab.gpu_test(kr, "component", ["tests/test_o2_graph_parity.py", "-k", selection], test_env)
+        if arm in ("projections", "combined"):
+            colab.gpu_test(kr, "projection", ["tests/test_o2_graph_parity.py", "-k", "fused_"], test_env)
         return
     if stage == "profile":
         from scripts.o2_run import trace_stats
@@ -299,6 +329,28 @@ def worker(stage, arm, base, model, out, suffix):
         raise ValueError("Competition data cardinality mismatch")
     if stage == "reference":
         reference_dev(bench, model, dev, out)
+    elif stage == "submission":
+        test = list(csv.DictReader((base / "data/test.csv").open()))
+        if len(test) != 200 or not {"id", "question"} <= set(test[0]):
+            raise ValueError("Competition test.csv does not match the 200-row starter schema")
+        dest = out / arm
+        with server(model, arm, dest / "submission-server.log"):
+            with capture_rows(bench) as calls:
+                measured = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=2)
+            replicas = kr.replica_metrics(URL, 2)
+            kr.check_completions(replicas, len(workload) + 2)
+            if len(calls[-1]) != len(workload) or measured["ttft_p99_s"] > TTFT_LIMIT:
+                raise RuntimeError("Submission workload failed the original timing gate")
+            answers = bench.run_answers(URL, MODEL, [row["question"] for row in test])
+            kr.check_completions(kr.replica_metrics(URL, 2), len(workload) + 2 + len(test))
+        with (dest / "submission.csv").open("w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=("id", "answer", "tok_s", "ttft_p99_s"))
+            writer.writeheader()
+            writer.writerows({"id": row["id"], "answer": answer,
+                              "tok_s": measured["output_tok_s"], "ttft_p99_s": measured["ttft_p99_s"]}
+                             for row, answer in zip(test, answers, strict=True))
+        write(dest / "submission-metrics.json", {"metrics": measured, "rows": len(answers),
+              "workload": "original", "request_failures": 0, "replicas": replicas})
     else:
         phase = stage + suffix
         run_benchmark(bench, kr, model, arm, out / arm / phase, workload, dev, stage == "screen")
@@ -364,8 +416,8 @@ def select(summary):
     summary["recommendation"] = eligible[0]["arm"] if eligible else None
     summary["best_available_tradeoff"] = ranked[0]["arm"] if ranked else None
     summary["qualification"] = (
-        "Single-T4 measurements clear the fresh latency limit and dev accuracy proxy; "
-        "hidden accuracy and the required dual-T4 run are unverified."
+        "Dual-T4 measurements clear the fresh latency limit and dev accuracy proxy; "
+        "hidden accuracy remains unverified."
         if eligible else "No configuration satisfies the measured qualification constraints."
     )
 
@@ -375,7 +427,7 @@ def checkpoint():
 
     from scripts.colab_run import REVISION
 
-    return snapshot_download(MODEL, revision=REVISION, local_files_only=True)
+    return snapshot_download(MODEL, revision=REVISION, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"])
 
 
 def suite(args):
@@ -391,7 +443,7 @@ def suite(args):
                "budget_minutes": args.minutes, "workload": {"full": 300, "screen": 64, "concurrency": 32}}
     started = time.monotonic()
     deadline = started + 60 * args.minutes
-    screening_deadline = started + min(21 * 60, 27 * args.minutes)
+    screening_deadline = started + min(60 * 60, 0.55 * 60 * args.minutes)
 
     def save(stage):
         summary["stage"] = stage
@@ -491,6 +543,15 @@ def suite(args):
         for arm in ("control", best) if best else ("control",):
             if any(r["arm"] == arm for r in summary["ranked"]):
                 run("profile", arm)
+        winner = next((r for r in summary["ranked"] if r["arm"] != "control"
+                       and r.get("stable", True) and r["accuracy_pass"] and r["ttft_pass"]), None)
+        if winner:
+            summary["winning_configuration"] = {"arm": winner["arm"], "flags": winner["flags"]}
+            run("submission", winner["arm"])
+        else:
+            summary["winning_configuration"] = None
+            summary["submission"] = {"status": "not_created", "reason":
+                                      "No optimized configuration passed measured TTFT and dev accuracy gates."}
         summary["status"] = "complete" if summary["full_results"] else "incomplete"
     except BaseException:
         summary.update(status="failed", diagnostic=traceback.format_exc())
@@ -507,7 +568,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--mirror", type=Path, help="Optional persistent results mirror")
-    parser.add_argument("--minutes", type=int, default=55)
+    parser.add_argument("--minutes", type=int, default=240)
     parser.add_argument("--stage", choices=TIMEOUT)
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--suffix", default="")

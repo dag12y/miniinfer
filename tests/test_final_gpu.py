@@ -22,8 +22,8 @@ def test_candidate_on_pinned_checkpoint():
     from miniinfer.engine import Engine, EngineConfig
 
     options = json.loads(os.environ["MINIINFER_FINAL_OPTIONS"])
-    config = EngineConfig(max_batch_size=4, max_context=768, decode_kv="view",
-                          graph_keep_logits=True, **options)
+    options.setdefault("decode_kv", "view")
+    config = EngineConfig(max_batch_size=4, max_context=768, graph_keep_logits=True, **options)
     tokenizer = load_tokenizer(path)
     messages = [
         [{"role": "user", "content": f"Compute {n} minus 17. Show your reasoning."}]
