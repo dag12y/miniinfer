@@ -127,7 +127,10 @@ An independent batched HF greedy pass scores the same 50 questions afterwards.
 - `arms.json` — each arm's absolute numbers, flags, replica counters and screen.
 - `<arm>/screen-summary.json` — decode step median and tokens/s per batch size, plus
   `graph_captures`, `graph_capture_s`, `graph_fallback_steps` and `graph_failure`.
-- `graph-parity.json`, `o1-parity.json` — the capture and numerics gates.
+- `graph-parity-graph_replay.json`, `graph-parity-fused_slices.json`,
+  `graph-parity-fused_forward.json`, `o1-parity.json` — the capture and numerics
+  gates. A replay gate reports its worst logit delta, the cache deltas and any
+  greedy mismatch; the repair path is visible there rather than only in a pass.
 - `dev-differences-{fresh,warm}.json` — paired predictions where any arm, another
   arm and HF disagree.
 - `source.json` — the bundle manifest, including the original `bench.py` and
