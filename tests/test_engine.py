@@ -13,7 +13,7 @@ def model():
     return QwenModel(ModelConfig(41, 16, 32, 2, 4, 2, 64)).eval()
 
 
-@pytest.fixture(params=["contiguous", "paged"])
+@pytest.fixture(params=["contiguous", "view", "paged"])
 def cfg(request):
     return EngineConfig(
         max_batch_size=3,
@@ -21,7 +21,8 @@ def cfg(request):
         prefill_budget=8,
         block_size=2,
         prefix_capacity=12,
-        kv_backend=request.param,
+        kv_backend="paged" if request.param == "paged" else "contiguous",
+        decode_kv="view" if request.param == "view" else "gather",
     )
 
 

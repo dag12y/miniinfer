@@ -20,12 +20,17 @@ class EngineConfig:
     max_queue: int = 256  # includes running requests
 
     kv_backend: str = "contiguous"
+    decode_kv: str = "gather"
 
     def __post_init__(self):
         if self.kv_backend not in ("contiguous", "paged"):
             raise ValueError("kv_backend must be contiguous or paged")
+        if self.decode_kv not in ("gather", "view") or (
+            self.decode_kv == "view" and self.kv_backend == "paged"
+        ):
+            raise ValueError("Decode views require contiguous KV storage")
         for field in fields(self):
-            if field.name == "kv_backend":
+            if field.name in ("kv_backend", "decode_kv"):
                 continue
             value = getattr(self, field.name)
             minimum = 0 if field.name == "prefix_capacity" else 1
@@ -70,7 +75,9 @@ class Engine:
             )
             self.prefix = self.cache
         else:
-            self.cache = model.allocate_cache(config.max_batch_size, config.max_context)
+            self.cache = model.allocate_cache(
+                config.max_batch_size, config.max_context, decode_kv=config.decode_kv
+            )
             self.prefix = PrefixCache(model, config.prefix_capacity, config.block_size)
         self._slots = list(reversed(range(config.max_batch_size)))
         self._jobs = {}
@@ -256,6 +263,11 @@ class Engine:
             prefix_blocks=len(self.prefix.edges),
             prefix_evictions=self.prefix.evictions,
         )
+        if self.config.kv_backend == "contiguous":
+            counts.update(
+                single_token_view_steps=self.cache.view_steps,
+                single_token_gather_steps=self.cache.gather_steps,
+            )
         calls = self._counts["model_calls"]
         counts["batch_utilization"] = self._counts["batch_rows"] / max(
             1, calls * self.config.max_batch_size

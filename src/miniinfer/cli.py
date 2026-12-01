@@ -20,6 +20,7 @@ def main():
         p.add_argument("--prefix-capacity", type=int, default=8192 if name == "serve" else 0)
         p.add_argument("--prefill-budget", type=int, default=2048)
         p.add_argument("--kv-backend", choices=("contiguous", "paged"), default="contiguous")
+        p.add_argument("--decode-kv", choices=("gather", "view"), default="gather")
         p.add_argument("--block-size", type=int, default=32)
         if name == "serve":
             p.add_argument("--devices", default="cuda:0")
@@ -41,6 +42,7 @@ def main():
         prefill_budget=args.prefill_budget,
         block_size=args.block_size,
         kv_backend=args.kv_backend,
+        decode_kv=args.decode_kv,
     )
     if args.command == "serve":
         import uvicorn

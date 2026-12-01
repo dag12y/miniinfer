@@ -76,12 +76,31 @@ class ModelConfig:
         return config
 
 
-@dataclass(frozen=True)
+@dataclass
 class KVCache:
     """Keys and values laid out as [layers, slots, KV heads, positions, head size]."""
 
     keys: Tensor
     values: Tensor
+
+    decode_kv: str = "gather"
+    view_steps: int = 0
+    gather_steps: int = 0
+
+
+def _decode_runs(ordered: list[int]) -> tuple[tuple[slice, slice], ...]:
+    """Basic slices in sorted slot order. Limit fragmented batches to two SDPA calls."""
+    stride = ordered[1] - ordered[0] if len(ordered) > 1 else 1
+    if ordered == list(range(ordered[0], ordered[-1] + 1, stride)):
+        return ((slice(0, len(ordered)), slice(ordered[0], ordered[-1] + 1, stride)),)
+    breaks = [i for i in range(1, len(ordered)) if ordered[i] != ordered[i - 1] + 1]
+    if len(breaks) == 1:
+        cut = breaks[0]
+        return (
+            (slice(0, cut), slice(ordered[0], ordered[cut - 1] + 1)),
+            (slice(cut, len(ordered)), slice(ordered[cut], ordered[-1] + 1)),
+        )
+    return ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +116,8 @@ class _AttentionLayout:
     positions: Tensor
     query_block_size: int
     paged: PagedBatch | None
+    runs: tuple[tuple[slice, slice], ...]
+    direct_write: bool
 
 
 class _RMSNorm(nn.Module):
@@ -145,12 +166,29 @@ class _Attention(nn.Module):
         queries = _apply_rope(queries, cos, sin).transpose(1, 2)
         new_keys = _apply_rope(new_keys, cos, sin)
 
-        keys[layout.write_slots, :, layout.write_positions] = new_keys[
-            layout.batch_rows, layout.token_columns
-        ]
-        values[layout.write_slots, :, layout.write_positions] = new_values[
-            layout.batch_rows, layout.token_columns
-        ]
+        if layout.direct_write:
+            keys[layout.write_slots, :, layout.write_positions] = new_keys[:, 0]
+            values[layout.write_slots, :, layout.write_positions] = new_values[:, 0]
+        else:
+            keys[layout.write_slots, :, layout.write_positions] = new_keys[
+                layout.batch_rows, layout.token_columns
+            ]
+            values[layout.write_slots, :, layout.write_positions] = new_values[
+                layout.batch_rows, layout.token_columns
+            ]
+        if layout.runs:
+            queries = queries.reshape(batch, -1, self.groups, self.head_dim)
+            parts = [
+                F.scaled_dot_product_attention(
+                    queries[rows],
+                    keys[physical, :, : layout.prefix_width],
+                    values[physical, :, : layout.prefix_width],
+                    attn_mask=None if layout.mask is None else layout.mask[rows],
+                )
+                for rows, physical in layout.runs
+            ]
+            attended = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+            return self.o_proj(attended.reshape(batch, 1, -1))
         if layout.paged is None:
             active_keys = keys[:, :, : layout.prefix_width].index_select(0, layout.slots)
             active_values = values[:, :, : layout.prefix_width].index_select(0, layout.slots)
@@ -315,13 +353,15 @@ class QwenModel(nn.Module):
             raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(missing))}")
         return model.eval()
 
-    def allocate_cache(self, slots: int, capacity: int) -> KVCache:
+    def allocate_cache(self, slots: int, capacity: int, *, decode_kv: str = "gather") -> KVCache:
         config = self.config
         if slots < 1 or not 1 <= capacity <= config.max_position_embeddings:
             raise ValueError("Cache requires at least one slot and a capacity within the model context")
         shape = (config.num_hidden_layers, slots, config.num_key_value_heads, capacity, config.head_dim)
         keys = torch.zeros(shape, device=self.device, dtype=self.dtype)
-        return KVCache(keys, torch.zeros_like(keys))
+        if decode_kv not in ("gather", "view"):
+            raise ValueError("decode_kv must be gather or view")
+        return KVCache(keys, torch.zeros_like(keys), decode_kv)
 
     @torch.inference_mode()
     def forward(
@@ -365,6 +405,25 @@ class QwenModel(nn.Module):
         ):
             raise ValueError("Token ranges must fit the input width and context capacity")
 
+        # Plan on the host once. All layers share this ordering. Restore caller
+        # order on the small hidden states before the vocabulary projection.
+        runs = ()
+        inverse = None
+        direct_write = width == 1 and paged_cache is None and cache.decode_kv == "view"
+        if direct_write:
+            physical_slots = slots.tolist()
+            ordered = sorted(physical_slots)
+            runs = _decode_runs(ordered)
+            if runs and physical_slots != ordered:
+                order = slots.argsort()
+                inverse = order.argsort()
+                slots, starts, lengths = slots[order], starts[order], lengths[order]
+                input_ids = input_ids.index_select(0, order.to(input_ids.device))
+        if width == 1 and paged_cache is None:
+            if runs:
+                cache.view_steps += 1
+            else:
+                cache.gather_steps += 1
         ends = starts + lengths
         prefix_width = int(ends.max())
         columns = torch.arange(width, device="cpu")
@@ -407,6 +466,8 @@ class QwenModel(nn.Module):
             positions=device_positions,
             query_block_size=query_block_size,
             paged=paged,
+            runs=runs,
+            direct_write=direct_write,
         )
 
         input_ids = input_ids.to(device, non_blocking=True)
@@ -427,6 +488,8 @@ class QwenModel(nn.Module):
             rows = (
                 torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)
             )
+            if inverse is not None:
+                rows = inverse[rows]
             last_hidden = hidden[
                 rows.to(device, non_blocking=True), last_columns[rows].to(device, non_blocking=True)
             ]
