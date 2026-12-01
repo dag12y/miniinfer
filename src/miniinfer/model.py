@@ -319,9 +319,7 @@ class QwenModel(nn.Module):
         config = self.config
         if slots < 1 or not 1 <= capacity <= config.max_position_embeddings:
             raise ValueError("Cache requires at least one slot and a capacity within the model context")
-        shape = (
-            config.num_hidden_layers, slots, config.num_key_value_heads, capacity, config.head_dim
-        )
+        shape = (config.num_hidden_layers, slots, config.num_key_value_heads, capacity, config.head_dim)
         keys = torch.zeros(shape, device=self.device, dtype=self.dtype)
         return KVCache(keys, torch.zeros_like(keys))
 
@@ -333,18 +331,20 @@ class QwenModel(nn.Module):
         slots: Tensor,
         starts: Tensor,
         lengths: Tensor,
+        *,
+        output_rows: list[int] | None = None,
     ) -> Tensor:
         """Append right-padded tokens and return the last valid logits for each row.
 
         Each slot must be unique within the batch and contain the prefix through
         its start offset. Metadata may reside on the CPU or model device.
+        output_rows optionally restricts the projection to rows needing a next token.
         """
         if input_ids.ndim != 2 or input_ids.dtype != torch.long or not input_ids.numel():
             raise ValueError("Input IDs must be a nonempty [batch, tokens] LongTensor")
         batch, width = input_ids.shape
         if any(
-            tensor.shape != (batch,) or tensor.dtype != torch.long
-            for tensor in (slots, starts, lengths)
+            tensor.shape != (batch,) or tensor.dtype != torch.long for tensor in (slots, starts, lengths)
         ):
             raise ValueError("Slots, starts, and lengths must be batch-sized LongTensors")
         if slots.device == starts.device == lengths.device and slots.device.type != "cpu":
@@ -358,7 +358,9 @@ class QwenModel(nn.Module):
         capacity = paged_cache.capacity if paged_cache is not None else cache.keys.shape[3]
         capacity = min(capacity, self.config.max_position_embeddings)
         if (
-            torch.any(starts < 0) or torch.any(lengths < 1) or torch.any(lengths > width)
+            torch.any(starts < 0)
+            or torch.any(lengths < 1)
+            or torch.any(lengths > width)
             or torch.any(starts > capacity - lengths)
         ):
             raise ValueError("Token ranges must fit the input width and context capacity")
@@ -419,10 +421,16 @@ class QwenModel(nn.Module):
         sin = angles.sin().to(self.dtype)
         for layer_index, layer in enumerate(self.model.layers):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
-        last_hidden = hidden[
-            torch.arange(batch, device=device), last_columns.to(device, non_blocking=True)
-        ]
-        logits = self.lm_head(self.model.norm(last_hidden))
+        if output_rows == []:
+            logits = hidden.new_empty((0, self.config.vocab_size))
+        else:
+            rows = (
+                torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)
+            )
+            last_hidden = hidden[
+                rows.to(device, non_blocking=True), last_columns[rows].to(device, non_blocking=True)
+            ]
+            logits = self.lm_head(self.model.norm(last_hidden))
         if paged_cache is not None:
             paged_cache.commit(slots, ends)
         return logits

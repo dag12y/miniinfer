@@ -1,4 +1,5 @@
 """Single-replica greedy generation, bounded admission and continuous batching."""
+
 from collections import Counter, deque
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -63,8 +64,10 @@ class Engine:
         self.config = config
         if config.kv_backend == "paged":
             from .paged import PagedKV
-            self.cache = PagedKV(model, config.max_batch_size, config.max_context,
-                                 config.block_size, config.prefix_capacity)
+
+            self.cache = PagedKV(
+                model, config.max_batch_size, config.max_context, config.block_size, config.prefix_capacity
+            )
             self.prefix = self.cache
         else:
             self.cache = model.allocate_cache(config.max_batch_size, config.max_context)
@@ -151,11 +154,17 @@ class Engine:
                 cold.add(key)
             self._prefill.append(req)
 
-    def _forward(self, batch, rows):
+    def _forward(self, batch, rows, output_rows=None):
         width = max(map(len, rows))
         inputs = torch.tensor([list(row) + [0] * (width - len(row)) for row in rows])
-        logits = self.model(inputs, self.cache, torch.tensor([r.slot for r in batch]),
-                            torch.tensor([r.position for r in batch]), torch.tensor(list(map(len, rows))))
+        logits = self.model(
+            inputs,
+            self.cache,
+            torch.tensor([r.slot for r in batch]),
+            torch.tensor([r.position for r in batch]),
+            torch.tensor(list(map(len, rows))),
+            output_rows=output_rows,
+        )
         self._counts["model_calls"] += 1
         self._counts["batch_rows"] += len(batch)
         self._counts["padded_input_positions"] += len(batch) * width
@@ -192,41 +201,50 @@ class Engine:
         self._admit()
         batch, chunks = [], []
         width = 0
-        while self._prefill:
-            req = self._prefill[0]
+        for req in self._prefill:
             # Bound the padded matrix, including work for short rows.
             available = self.config.prefill_budget // (1 + len(batch))
             if width > available:
                 break
-            chunk = req.prompt[req.position:req.position + available]
+            chunk = req.prompt[req.position : req.position + available]
             if not chunk:
                 break
-            batch.append(self._prefill.popleft())
+            batch.append(req)
             chunks.append(chunk)
             width = max(width, len(chunk))
         if batch:
-            logits = self._forward(batch, chunks)
-            ready = []
-            for i, (req, chunk) in enumerate(zip(batch, chunks, strict=True)):
+            ready = [
+                i
+                for i, (req, chunk) in enumerate(zip(batch, chunks, strict=True))
+                if req.position + len(chunk) == len(req.prompt)
+            ]
+            logits = self._forward(batch, chunks, output_rows=ready)
+            for req, chunk in zip(batch, chunks, strict=True):
+                self._prefill.popleft()
                 req.position += len(chunk)
                 self._counts["prefill_tokens_computed"] += len(chunk)
                 self.prefix.publish(req.prompt, req.slot, self.cache, req.position)
-                if req.position == len(req.prompt):
-                    ready.append(i)
-                else:
+                if req.position < len(req.prompt):
                     self._prefill.append(req)
             if ready:
-                picked = logits[ready].argmax(-1).tolist()
+                picked = logits.argmax(-1).tolist()
                 for i, token in zip(ready, picked, strict=True):
                     events.append(self._emit(batch[i], token))
         return events
 
     def metrics(self):
         counts = dict(self._counts)
-        counts.update(active=len(self._jobs), waiting=len(self._waiting), free_slots=len(self._slots),
-                      prefix_blocks=len(self.prefix.edges), prefix_evictions=self.prefix.evictions)
+        counts.update(
+            active=len(self._jobs),
+            waiting=len(self._waiting),
+            free_slots=len(self._slots),
+            prefix_blocks=len(self.prefix.edges),
+            prefix_evictions=self.prefix.evictions,
+        )
         calls = self._counts["model_calls"]
-        counts["batch_utilization"] = self._counts["batch_rows"] / max(1, calls * self.config.max_batch_size)
+        counts["batch_utilization"] = self._counts["batch_rows"] / max(
+            1, calls * self.config.max_batch_size
+        )
         lookups = self._counts["prefix_hits"] + self._counts["prefix_misses"]
         counts["prefix_hit_rate"] = self._counts["prefix_hits"] / max(1, lookups)
         return counts

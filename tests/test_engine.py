@@ -15,7 +15,14 @@ def model():
 
 @pytest.fixture(params=["contiguous", "paged"])
 def cfg(request):
-    return EngineConfig(max_batch_size=3, max_context=32, prefill_budget=8, block_size=2, prefix_capacity=12, kv_backend=request.param)
+    return EngineConfig(
+        max_batch_size=3,
+        max_context=32,
+        prefill_budget=8,
+        block_size=2,
+        prefix_capacity=12,
+        kv_backend=request.param,
+    )
 
 
 def test_batch_prefix_sharing_and_slot_reuse(model, cfg):
@@ -86,8 +93,46 @@ def test_admission_bounds_and_batch_rollback(model, cfg):
     assert engine.metrics()["free_slots"] == 3
 
 
-@pytest.mark.parametrize("setting", [{"max_context": 0}, {"max_batch_size": -1},
-                                     {"prefix_capacity": -2}, {"prefill_budget": True}])
+@pytest.mark.parametrize(
+    "setting",
+    [{"max_context": 0}, {"max_batch_size": -1}, {"prefix_capacity": -2}, {"prefill_budget": True}],
+)
 def test_invalid_config(setting):
     with pytest.raises(ValueError):
         EngineConfig(**setting)
+
+
+def test_partial_prefill_skips_vocab_projection_and_can_retry(model, cfg, monkeypatch):
+    engine = Engine(model, replace(cfg, prefill_budget=2))
+    engine.submit("chunks", [1, 2, 3, 4, 5], 1)
+    widths = []
+    handle = model.lm_head.register_forward_hook(lambda _m, args, _out: widths.append(args[0].shape[0]))
+    with monkeypatch.context() as patch:
+
+        def fail(_ids):
+            raise RuntimeError("injected forward failure")
+
+        patch.setattr(model.model.embed_tokens, "forward", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            engine.step()
+    assert engine.step() == [] and engine.step() == []
+    assert widths == []
+    assert engine.step()[0].finish_reason == "length"
+    assert widths == [1]
+    handle.remove()
+    assert engine.metrics()["free_slots"] == cfg.max_batch_size
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["contiguous", "paged"])
+def test_gpu_scheduler_and_prefix_match_single_request(model, backend):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    model = model.to(device="cuda", dtype=torch.float16)
+    cfg = EngineConfig(max_context=32, max_batch_size=4, prefill_budget=8, block_size=2, prefix_capacity=12)
+    prompts = [[5, 1, 2, 3, 4, 6], [5, 1, 2, 3, 8], [19, 3]]
+    baseline = Engine(model, replace(cfg, max_batch_size=1, prefix_capacity=0))
+    expected = [baseline.generate([prompt], 3)[0] for prompt in prompts]
+    engine = Engine(model, replace(cfg, kv_backend=backend))
+    assert engine.generate(prompts, 3) == expected
+    assert engine.metrics()["prefix_tokens_reused"] >= 4
