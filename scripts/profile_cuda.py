@@ -19,20 +19,35 @@ def main():
     p.add_argument("--prompt-length", type=int, default=1440)
     p.add_argument("--tokens", type=int, default=16)
     p.add_argument("--decode-kv", choices=("gather", "view"), default="gather")
+    p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
+    p.add_argument("--fused-norm", action="store_true")
+    p.add_argument("--fused-qkv", action="store_true")
+    p.add_argument("--fused-mlp", action="store_true")
     p.add_argument("--trace", action="store_true", help="Record a separate decode operator trace")
     args = p.parse_args()
     if min(args.batches) < 1 or args.prompt_length < 1 or args.tokens < 2:
         p.error("Positive batch sizes, prompt length and at least two output tokens are required")
     if not torch.cuda.is_available():
         p.error("CUDA is required for performance measurements")
-    engine = Engine.from_pretrained(args.model_dir, "cuda:0",
-                                    EngineConfig(max_batch_size=max(args.batches), prefix_capacity=0, decode_kv=args.decode_kv,
-                                                 max_context=args.prompt_length + args.tokens,
-                                                 prefill_budget=max(args.batches) * args.prompt_length))
+    config = EngineConfig(
+        max_batch_size=max(args.batches),
+        prefix_capacity=0,
+        decode_kv=args.decode_kv,
+        max_context=args.prompt_length + args.tokens,
+        prefill_budget=max(args.batches) * args.prompt_length,
+        cuda_graphs=args.cuda_graphs,
+        fused_norm=args.fused_norm,
+        fused_qkv=args.fused_qkv,
+        fused_mlp=args.fused_mlp,
+    )
+    engine = Engine.from_pretrained(args.model_dir, "cuda:0", config)
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"workload": "synthetic offline, zero prefix cache", "model_dir": args.model_dir,
               "decode_kv": args.decode_kv, "environment": hardware_info(), "prompt_length": args.prompt_length,
-              "tokens_per_request": args.tokens, "runs": []}
+              "tokens_per_request": args.tokens,
+              "arm": {"cuda_graphs": args.cuda_graphs, "fused_norm": args.fused_norm,
+                      "fused_qkv": args.fused_qkv, "fused_mlp": args.fused_mlp},
+              "runs": []}
     for batch in args.batches:
         for row in range(batch):
             ids = [(i + row) % engine.model.config.vocab_size for i in range(args.prompt_length)]
@@ -51,11 +66,22 @@ def main():
             engine.step()
             torch.cuda.synchronize()
             decode_steps.append(time.perf_counter() - begin)
-        report["runs"].append(dict(batch_size=batch, prefill_s=prefill,
-                                   prompt_tok_s=batch * args.prompt_length / prefill,
-                                   decode_step_median_s=statistics.median(decode_steps),
-                                   decode_tok_s=batch * len(decode_steps) / sum(decode_steps),
-                                   peak_allocated_bytes=torch.cuda.max_memory_allocated()))
+        metrics = engine.metrics()
+        report["runs"].append(dict(
+            batch_size=batch,
+            prefill_s=prefill,
+            prompt_tok_s=batch * args.prompt_length / prefill,
+            decode_step_median_s=statistics.median(decode_steps),
+            decode_step_p90_s=sorted(decode_steps)[int(0.9 * (len(decode_steps) - 1))],
+            decode_tok_s=batch * len(decode_steps) / sum(decode_steps),
+            peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+            steps={key: metrics[key] for key in (
+                "model_calls", "batch_utilization", "single_token_view_steps",
+                "single_token_gather_steps", "single_token_graph_steps",
+                "graph_captures", "graph_capture_s", "graph_replay_steps",
+                "graph_fallback_steps", "graph_cached_widths", "graph_failure",
+            ) if key in metrics},
+        ))
         (args.output / "profile.json").write_text(json.dumps(report, indent=2))
     if args.trace:
         batch = max(args.batches)
