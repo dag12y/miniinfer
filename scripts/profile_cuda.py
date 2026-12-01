@@ -18,6 +18,7 @@ def main():
     p.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8, 16, 32])
     p.add_argument("--prompt-length", type=int, default=1440)
     p.add_argument("--tokens", type=int, default=16)
+    p.add_argument("--decode-kv", choices=("gather", "view"), default="gather")
     p.add_argument("--trace", action="store_true", help="Record a separate decode operator trace")
     args = p.parse_args()
     if min(args.batches) < 1 or args.prompt_length < 1 or args.tokens < 2:
@@ -25,12 +26,12 @@ def main():
     if not torch.cuda.is_available():
         p.error("CUDA is required for performance measurements")
     engine = Engine.from_pretrained(args.model_dir, "cuda:0",
-                                    EngineConfig(max_batch_size=max(args.batches), prefix_capacity=0,
+                                    EngineConfig(max_batch_size=max(args.batches), prefix_capacity=0, decode_kv=args.decode_kv,
                                                  max_context=args.prompt_length + args.tokens,
                                                  prefill_budget=max(args.batches) * args.prompt_length))
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"workload": "synthetic offline, zero prefix cache", "model_dir": args.model_dir,
-              "environment": hardware_info(), "prompt_length": args.prompt_length,
+              "decode_kv": args.decode_kv, "environment": hardware_info(), "prompt_length": args.prompt_length,
               "tokens_per_request": args.tokens, "runs": []}
     for batch in args.batches:
         for row in range(batch):
