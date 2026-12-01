@@ -1,20 +1,13 @@
 # Resume MiniInfer
 
-The last verified implementation checkpoint is `bd6f125` on `main`. Qwen execution, continuous batching, both KV backends, prefix caching, replica serving and benchmarking are integrated. Local checks passed 40 tests with 6 CUDA/checkpoint skips. The extracted private bundle passed its 34 CPU tests. GPU validation and competition performance remain pending. There are no known failing fixture tests. Eager KV gathering, CPU scheduling and streamed detokenization still need profiling.
+Verified implementation c20ca75 includes the opt-in O1 decode KV views and paired Colab runner. The 460d066 baseline passed full-model validation and completed the competition workload on one Colab T4. The O1 path has local correctness coverage; target GPU results are pending. Baseline dev accuracy was 23/50, with per-item historical predictions unavailable.
 
 ```bash
 cd ~/Projects/MiniInfer
 git status -sb
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
-.venv/bin/miniinfer hardware
-python scripts/kaggle_bundle.py --owner dagmyibabe --mode competition
+python scripts/o1_bundle.py
 ```
 
-Current milestone is target-hardware validation. Wait for the separate M3 experiment to finish. Then launch MiniInfer's dedicated private notebook once.
-
-```bash
-kaggle kernels push -p artifacts/kaggle --accelerator NvidiaTeslaT4 --timeout 3600
-```
-
-Retrieve output using `kaggle kernels output dagmyibabe/miniinfer-t4-validation -p artifacts/kaggle-result`. Check notebook status and logs, then `status.json`, `agreement.json`, both fresh-run reports, both dev reports and `operators.txt`. The completion audit and model parity gate run inside the notebook. Next implementation task is the first decode optimization justified by that trace. Source and packaging details are in [benchmarking.md](benchmarking.md).
+Next task is the existing-runtime O1 run using the cached checkpoint, original data and `run_dir`. [Upload cells and measurement details](o1-colab.md). Compare fresh and warm metrics, HF and dev parity and summed CUDA gather time before selecting further work. Kaggle and M3 are outside this iteration.
