@@ -18,8 +18,14 @@ class EngineConfig:
     block_size: int = 32
     max_queue: int = 256  # includes running requests
 
+    kv_backend: str = "contiguous"
+
     def __post_init__(self):
+        if self.kv_backend not in ("contiguous", "paged"):
+            raise ValueError("kv_backend must be contiguous or paged")
         for field in fields(self):
+            if field.name == "kv_backend":
+                continue
             value = getattr(self, field.name)
             minimum = 0 if field.name == "prefix_capacity" else 1
             if type(value) is not int or value < minimum:
@@ -55,8 +61,14 @@ class Engine:
             raise ValueError("Configured context exceeds the model context")
         self.model = model.eval()
         self.config = config
-        self.cache = model.allocate_cache(config.max_batch_size, config.max_context)
-        self.prefix = PrefixCache(model, config.prefix_capacity, config.block_size)
+        if config.kv_backend == "paged":
+            from .paged import PagedKV
+            self.cache = PagedKV(model, config.max_batch_size, config.max_context,
+                                 config.block_size, config.prefix_capacity)
+            self.prefix = self.cache
+        else:
+            self.cache = model.allocate_cache(config.max_batch_size, config.max_context)
+            self.prefix = PrefixCache(model, config.prefix_capacity, config.block_size)
         self._slots = list(reversed(range(config.max_batch_size)))
         self._jobs = {}
         self._waiting = deque()
@@ -104,6 +116,8 @@ class Engine:
         self._jobs.pop(req.request_id)
         self._decode.pop(req.request_id, None)
         if req.slot >= 0:
+            if self.config.kv_backend == "paged":
+                self.cache.release(req.slot)
             self._slots.append(req.slot)
 
     def cancel(self, request_id):

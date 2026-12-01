@@ -39,7 +39,7 @@ def _last_logits(model, sequences):
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_prefill_and_mixed_cache_offsets(reference_model, tmp_path, monkeypatch, chunked, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
@@ -101,7 +101,7 @@ def _assert_greedy_parity(model, reference, atol, rtol):
         logits = model(next_tokens[:, None], cache, slots, lengths + step, torch.ones_like(lengths))
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_greedy_decode_matches_transformers(reference_model, tmp_path, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
@@ -115,9 +115,14 @@ def test_greedy_decode_matches_transformers(reference_model, tmp_path, device):
 
 def test_sharded_untied_checkpoint(reference_model, tmp_path):
     reference_model.config.tie_word_embeddings = False
-    reference_model.lm_head.weight = torch.nn.Parameter(reference_model.lm_head.weight.detach().clone() * 1.25)
+    untied_weight = reference_model.lm_head.weight.detach().clone() * 1.25
+    reference_model.lm_head.weight = torch.nn.Parameter(untied_weight)
     reference_model.save_pretrained(tmp_path, max_shard_size="1KB")
     assert (tmp_path / "model.safetensors.index.json").is_file()
+    shard = next(tmp_path.glob("model-*.safetensors"))
+    blob = tmp_path.parent / "shard_blob"
+    shard.rename(blob)
+    shard.symlink_to(blob)
     model = QwenModel.from_pretrained(tmp_path)
     assert model.lm_head.weight is not model.model.embed_tokens.weight
     assert model.config.rope_theta == 1_000_000.0

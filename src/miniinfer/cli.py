@@ -17,6 +17,7 @@ def main():
         p.add_argument("--batch-size", type=int, default=32 if name == "serve" else 1)
         p.add_argument("--prefix-capacity", type=int, default=8192 if name == "serve" else 0)
         p.add_argument("--prefill-budget", type=int, default=2048)
+        p.add_argument("--kv-backend", choices=("contiguous", "paged"), default="contiguous")
         p.add_argument("--block-size", type=int, default=32)
         if name == "serve":
             p.add_argument("--devices", default="cuda:0")
@@ -33,7 +34,7 @@ def main():
         return
     cfg = EngineConfig(max_batch_size=args.batch_size, max_context=args.max_context,
                        prefix_capacity=args.prefix_capacity, prefill_budget=args.prefill_budget,
-                       block_size=args.block_size)
+                       block_size=args.block_size, kv_backend=args.kv_backend)
     if args.command == "serve":
         import uvicorn
 

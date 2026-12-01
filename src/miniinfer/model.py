@@ -9,6 +9,8 @@ from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .paged import PagedBatch, PagedKV
+
 _MAX_MASKED_ATTENTION_SCORES = 16 * 1024 * 1024
 _MAX_CAUSAL_ATTENTION_SCORES = 64 * 1024 * 1024
 
@@ -59,10 +61,12 @@ class ModelConfig:
         rope = data.get("rope_parameters") or data.get("rope_scaling") or {}
         if rope.get("rope_type", rope.get("type", "default")) != "default":
             raise ValueError("Scaled RoPE is unsupported")
+        if rope.get("partial_rotary_factor", data.get("partial_rotary_factor", 1.0)) != 1.0:
+            raise ValueError("Partial rotary embeddings are unsupported")
         if "rope_theta" in rope:
             data["rope_theta"] = rope["rope_theta"]
-        if data.get("use_sliding_window") or "sliding_attention" in (data.get("layer_types") or []):
-            raise ValueError("Sliding-window attention is unsupported")
+        if data.get("use_sliding_window") or set(data.get("layer_types") or []) - {"full_attention"}:
+            raise ValueError("The checkpoint must use full attention")
         if data.get("quantization_config"):
             raise ValueError("Quantized checkpoints are unsupported")
         data.setdefault("num_key_value_heads", data["num_attention_heads"])
@@ -92,6 +96,7 @@ class _AttentionLayout:
     causal: bool
     positions: Tensor
     query_block_size: int
+    paged: PagedBatch | None
 
 
 class _RMSNorm(nn.Module):
@@ -146,8 +151,12 @@ class _Attention(nn.Module):
         values[layout.write_slots, :, layout.write_positions] = new_values[
             layout.batch_rows, layout.token_columns
         ]
-        active_keys = keys[:, :, : layout.prefix_width].index_select(0, layout.slots)
-        active_values = values[:, :, : layout.prefix_width].index_select(0, layout.slots)
+        if layout.paged is None:
+            active_keys = keys[:, :, : layout.prefix_width].index_select(0, layout.slots)
+            active_values = values[:, :, : layout.prefix_width].index_select(0, layout.slots)
+        else:
+            active_keys = layout.paged.gather(keys)
+            active_values = layout.paged.gather(values)
         if width == 1:
             # All query heads at this position share the same mask. Use the
             # query-length axis for groups so decode doesn't expand the KV heads.
@@ -298,8 +307,9 @@ class QwenModel(nn.Module):
 
         if weight_map is not None and seen != weight_map.keys():
             raise ValueError("Some tensors listed in the checkpoint index were not found")
-        if config.tie_word_embeddings and seen.intersection({"lm_head.weight", "model.embed_tokens.weight"}):
-            seen.update({"lm_head.weight", "model.embed_tokens.weight"})
+        tied_names = {"lm_head.weight", "model.embed_tokens.weight"}
+        if config.tie_word_embeddings and seen.intersection(tied_names):
+            seen.update(tied_names)
         missing = parameters.keys() - seen
         if missing:
             raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(missing))}")
@@ -317,7 +327,12 @@ class QwenModel(nn.Module):
 
     @torch.inference_mode()
     def forward(
-        self, input_ids: Tensor, cache: KVCache, slots: Tensor, starts: Tensor, lengths: Tensor
+        self,
+        input_ids: Tensor,
+        cache: KVCache | PagedKV,
+        slots: Tensor,
+        starts: Tensor,
+        lengths: Tensor,
     ) -> Tensor:
         """Append right-padded tokens and return the last valid logits for each row.
 
@@ -327,18 +342,21 @@ class QwenModel(nn.Module):
         if input_ids.ndim != 2 or input_ids.dtype != torch.long or not input_ids.numel():
             raise ValueError("Input IDs must be a nonempty [batch, tokens] LongTensor")
         batch, width = input_ids.shape
-        if any(tensor.shape != (batch,) or tensor.dtype != torch.long for tensor in (slots, starts, lengths)):
+        if any(
+            tensor.shape != (batch,) or tensor.dtype != torch.long
+            for tensor in (slots, starts, lengths)
+        ):
             raise ValueError("Slots, starts, and lengths must be batch-sized LongTensors")
         if slots.device == starts.device == lengths.device and slots.device.type != "cpu":
             slots, starts, lengths = torch.stack((slots, starts, lengths)).cpu().unbind()
         else:
             slots, starts, lengths = slots.cpu(), starts.cpu(), lengths.cpu()
-        if (
-            torch.any(slots < 0) or torch.any(slots >= cache.keys.shape[1])
-            or slots.unique().numel() != batch
-        ):
+        paged_cache = cache if isinstance(cache, PagedKV) else None
+        slot_count = paged_cache.slot_count if paged_cache is not None else cache.keys.shape[1]
+        if torch.any(slots < 0) or torch.any(slots >= slot_count) or slots.unique().numel() != batch:
             raise ValueError("Batch slots must be distinct and within the cache")
-        capacity = min(cache.keys.shape[3], self.config.max_position_embeddings)
+        capacity = paged_cache.capacity if paged_cache is not None else cache.keys.shape[3]
+        capacity = min(capacity, self.config.max_position_embeddings)
         if (
             torch.any(starts < 0) or torch.any(lengths < 1) or torch.any(lengths > width)
             or torch.any(starts > capacity - lengths)
@@ -347,7 +365,7 @@ class QwenModel(nn.Module):
 
         ends = starts + lengths
         prefix_width = int(ends.max())
-        columns = torch.arange(width)
+        columns = torch.arange(width, device="cpu")
         valid = columns < lengths[:, None]
         batch_rows, token_columns = valid.nonzero(as_tuple=True)
         last_columns = lengths - 1
@@ -367,12 +385,26 @@ class QwenModel(nn.Module):
         query_block_size = max(1, score_limit // scores_per_query)
         if not (causal or uniform_decode) and query_block_size >= width:
             mask = torch.arange(prefix_width, device=device) <= device_positions[:, None, :, None]
+        write_positions = positions[batch_rows, token_columns]
+        paged = None
+        if paged_cache is not None:
+            paged = paged_cache.prepare(slots, starts, ends, batch_rows, write_positions, prefix_width)
         layout = _AttentionLayout(
-            slots.to(device, non_blocking=True), slots[batch_rows].to(device, non_blocking=True),
-            positions[batch_rows, token_columns].to(device, non_blocking=True),
-            batch_rows.to(device, non_blocking=True), token_columns.to(device, non_blocking=True),
-            prefix_width, mask, causal,
-            device_positions, query_block_size,
+            slots=slots.to(device, non_blocking=True),
+            write_slots=(
+                paged.write_pages if paged is not None else slots[batch_rows].to(device, non_blocking=True)
+            ),
+            write_positions=(
+                paged.write_offsets if paged is not None else write_positions.to(device, non_blocking=True)
+            ),
+            batch_rows=batch_rows.to(device, non_blocking=True),
+            token_columns=token_columns.to(device, non_blocking=True),
+            prefix_width=prefix_width,
+            mask=mask,
+            causal=causal,
+            positions=device_positions,
+            query_block_size=query_block_size,
+            paged=paged,
         )
 
         input_ids = input_ids.to(device, non_blocking=True)
@@ -390,4 +422,7 @@ class QwenModel(nn.Module):
         last_hidden = hidden[
             torch.arange(batch, device=device), last_columns.to(device, non_blocking=True)
         ]
-        return self.lm_head(self.model.norm(last_hidden))
+        logits = self.lm_head(self.model.norm(last_hidden))
+        if paged_cache is not None:
+            paged_cache.commit(slots, ends)
+        return logits

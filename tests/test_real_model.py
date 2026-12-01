@@ -34,7 +34,10 @@ def test_qwen_15b_instruct_greedy_parity():
         [{"role": "user", "content": "What is 4 + 8?"}],
     ]
     tokenized = [
-        tokenizer.encode(tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+        tokenizer.encode(
+            tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True),
+            add_special_tokens=False,
+        )
         for messages in prompts
     ]
     lengths = torch.tensor([len(tokens) for tokens in tokenized])
@@ -63,6 +66,8 @@ def test_qwen_15b_instruct_greedy_parity():
                 break
             logits = model(tokens[:, None], cache, slots, lengths + step, torch.ones_like(lengths))
             for row, token in enumerate(tokens):
-                output = reference(token.reshape(1, 1), past_key_values=reference_caches[row], use_cache=True)
+                output = reference(
+                    token.reshape(1, 1), past_key_values=reference_caches[row], use_cache=True
+                )
                 reference_logits[row] = output.logits[0, -1]
                 reference_caches[row] = output.past_key_values

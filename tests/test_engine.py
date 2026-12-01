@@ -13,9 +13,9 @@ def model():
     return QwenModel(ModelConfig(41, 16, 32, 2, 4, 2, 64)).eval()
 
 
-@pytest.fixture
-def cfg():
-    return EngineConfig(max_batch_size=3, max_context=32, prefill_budget=8, block_size=2, prefix_capacity=12)
+@pytest.fixture(params=["contiguous", "paged"])
+def cfg(request):
+    return EngineConfig(max_batch_size=3, max_context=32, prefill_budget=8, block_size=2, prefix_capacity=12, kv_backend=request.param)
 
 
 def test_batch_prefix_sharing_and_slot_reuse(model, cfg):

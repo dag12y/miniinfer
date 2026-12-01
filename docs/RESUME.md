@@ -5,3 +5,5 @@ Foundation checkpoint on an initially empty main branch. Python 3.12 venv create
 Model checkpoint follows foundation b9322b0. Tiny Qwen checkpoint logits and cached greedy steps matched Transformers 5.24.1 on CPU. Focused model suite passed 7 with 4 skips. GPU validation pending. The next task is scheduler and prefix integration.
 
 Last verified commit f096f49 (independent Qwen). Eight scheduler tests passed on CPU. Dense slots, immutable block-trie snapshots, cold-wave sharing, decode/prefill interleaving, greedy EOS, bounded queue and cancellation are integrated. Next task is a real spawned-replica API test and Kaggle packaging. No GPU results yet.
+
+Last verified commit 2e13a69. Focused model, scheduler and paged-cache suite passed 23 tests with 4 gated skips. Optional paged KV now shares full pages under refcounts and gathers each layer into SDPA. Next task is target-hardware validation of the default contiguous path and recording the private run.
