@@ -76,6 +76,15 @@ class ModelConfig:
         return config
 
 
+@dataclass(frozen=True)
+class ModelOptions:
+    """Independently selectable execution choices. Defaults preserve the original graph."""
+
+    fused_norm: bool = False
+    fused_qkv: bool = False
+    fused_mlp: bool = False
+
+
 @dataclass
 class KVCache:
     """Keys and values laid out as [layers, slots, KV heads, positions, head size]."""
@@ -86,6 +95,7 @@ class KVCache:
     decode_kv: str = "gather"
     view_steps: int = 0
     gather_steps: int = 0
+    graph_steps: int = 0
 
 
 def _decode_runs(ordered: list[int]) -> tuple[tuple[slice, slice], ...]:
@@ -121,12 +131,16 @@ class _AttentionLayout:
 
 
 class _RMSNorm(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, fused: bool = False):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(config.hidden_size))
         self.eps = config.rms_norm_eps
+        self.fused = fused
 
     def forward(self, hidden: Tensor) -> Tensor:
+        if self.fused:
+            weight = self.weight if self.weight.dtype == hidden.dtype else self.weight.to(hidden.dtype)
+            return F.rms_norm(hidden, (self.weight.numel(),), weight, self.eps)
         hidden_float = hidden.float()
         inverse_rms = torch.rsqrt(hidden_float.square().mean(dim=-1, keepdim=True) + self.eps)
         return self.weight * (hidden_float * inverse_rms).to(hidden.dtype)
@@ -139,16 +153,40 @@ def _apply_rope(states: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
 
 
 class _Attention(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, fused_qkv: bool = False):
         super().__init__()
         self.head_dim = config.head_dim
         self.groups = config.num_attention_heads // config.num_key_value_heads
-        query_width = config.num_attention_heads * self.head_dim
-        kv_width = config.num_key_value_heads * self.head_dim
-        self.q_proj = nn.Linear(config.hidden_size, query_width, bias=True)
-        self.k_proj = nn.Linear(config.hidden_size, kv_width, bias=True)
-        self.v_proj = nn.Linear(config.hidden_size, kv_width, bias=True)
-        self.o_proj = nn.Linear(query_width, config.hidden_size, bias=False)
+        self.query_width = config.num_attention_heads * self.head_dim
+        self.kv_width = config.num_key_value_heads * self.head_dim
+        self.fused_qkv = fused_qkv
+        if fused_qkv:
+            # One packed projection keeps the checkpoint layout: query rows first,
+            # then key, then value. Loading writes each source tensor into its slice.
+            self.qkv_proj = nn.Linear(
+                config.hidden_size, self.query_width + 2 * self.kv_width, bias=True
+            )
+            stop = self.query_width + self.kv_width
+            self._weight_map = {
+                "q_proj.weight": ("qkv_proj.weight", 0, self.query_width),
+                "q_proj.bias": ("qkv_proj.bias", 0, self.query_width),
+                "k_proj.weight": ("qkv_proj.weight", self.query_width, stop),
+                "k_proj.bias": ("qkv_proj.bias", self.query_width, stop),
+                "v_proj.weight": ("qkv_proj.weight", stop, stop + self.kv_width),
+                "v_proj.bias": ("qkv_proj.bias", stop, stop + self.kv_width),
+            }
+        else:
+            self.q_proj = nn.Linear(config.hidden_size, self.query_width, bias=True)
+            self.k_proj = nn.Linear(config.hidden_size, self.kv_width, bias=True)
+            self.v_proj = nn.Linear(config.hidden_size, self.kv_width, bias=True)
+            self._weight_map = {}
+        self.o_proj = nn.Linear(self.query_width, config.hidden_size, bias=False)
+
+    def project(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        if self.fused_qkv:
+            packed = self.qkv_proj(hidden)
+            return packed.split((self.query_width, self.kv_width, self.kv_width), dim=-1)
+        return self.q_proj(hidden), self.k_proj(hidden), self.v_proj(hidden)
 
     def forward(
         self,
@@ -160,9 +198,10 @@ class _Attention(nn.Module):
         layout: _AttentionLayout,
     ) -> Tensor:
         batch, width, _ = hidden.shape
-        queries = self.q_proj(hidden).reshape(batch, width, -1, self.head_dim)
-        new_keys = self.k_proj(hidden).reshape(batch, width, -1, self.head_dim)
-        new_values = self.v_proj(hidden).reshape(batch, width, -1, self.head_dim)
+        queries, new_keys, new_values = self.project(hidden)
+        queries = queries.reshape(batch, width, -1, self.head_dim)
+        new_keys = new_keys.reshape(batch, width, -1, self.head_dim)
+        new_values = new_values.reshape(batch, width, -1, self.head_dim)
         queries = _apply_rope(queries, cos, sin).transpose(1, 2)
         new_keys = _apply_rope(new_keys, cos, sin)
 
@@ -225,25 +264,75 @@ class _Attention(nn.Module):
             )
         return self.o_proj(attended.transpose(1, 2).reshape(batch, width, -1))
 
+    def decode(
+        self,
+        hidden: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        slots: Tensor,
+        positions: Tensor,
+        width: int,
+        mask: Tensor,
+    ) -> Tensor:
+        """One-token step over a fixed padded prefix width with static tensors.
+
+        Every input here is a device tensor or a Python integer, so the whole
+        expression sequence is safe to capture into a CUDA graph.
+        """
+        batch = hidden.shape[0]
+        queries, new_keys, new_values = self.project(hidden)
+        queries = _apply_rope(queries.reshape(batch, 1, -1, self.head_dim), cos, sin)
+        new_keys = _apply_rope(new_keys.reshape(batch, 1, -1, self.head_dim), cos, sin)
+        new_values = new_values.reshape(batch, 1, -1, self.head_dim)
+        keys[slots, :, positions] = new_keys[:, 0]
+        values[slots, :, positions] = new_values[:, 0]
+        grouped = queries.transpose(1, 2).reshape(batch, -1, self.groups, self.head_dim)
+        attended = F.scaled_dot_product_attention(
+            grouped, keys[:, :, :width], values[:, :, :width], attn_mask=mask
+        )
+        return self.o_proj(attended.reshape(batch, 1, -1))
+
 
 class _MLP(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, fused: bool = False):
         super().__init__()
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.intermediate_size = config.intermediate_size
+        self.fused = fused
+        if fused:
+            self.gate_up_proj = nn.Linear(
+                config.hidden_size, 2 * config.intermediate_size, bias=False
+            )
+            self._weight_map = {
+                "gate_proj.weight": ("gate_up_proj.weight", 0, config.intermediate_size),
+                "up_proj.weight": (
+                    "gate_up_proj.weight",
+                    config.intermediate_size,
+                    2 * config.intermediate_size,
+                ),
+            }
+        else:
+            self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+            self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+            self._weight_map = {}
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, hidden: Tensor) -> Tensor:
+        if self.fused:
+            gate, up = self.gate_up_proj(hidden).chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         return self.down_proj(F.silu(self.gate_proj(hidden)) * self.up_proj(hidden))
 
 
 class _DecoderLayer(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, options: ModelOptions):
         super().__init__()
-        self.self_attn = _Attention(config)
-        self.mlp = _MLP(config)
-        self.input_layernorm = _RMSNorm(config)
-        self.post_attention_layernorm = _RMSNorm(config)
+        self.self_attn = _Attention(config, options.fused_qkv)
+        self.mlp = _MLP(config, options.fused_mlp)
+        self.input_layernorm = _RMSNorm(config, options.fused_norm)
+        self.post_attention_layernorm = _RMSNorm(config, options.fused_norm)
+        self._weight_map = {}
 
     def forward(
         self,
@@ -257,25 +346,50 @@ class _DecoderLayer(nn.Module):
         hidden = hidden + self.self_attn(self.input_layernorm(hidden), cos, sin, keys, values, layout)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
+    def decode(
+        self,
+        hidden: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        slots: Tensor,
+        positions: Tensor,
+        width: int,
+        mask: Tensor,
+    ) -> Tensor:
+        hidden = hidden + self.self_attn.decode(
+            self.input_layernorm(hidden), cos, sin, keys, values, slots, positions, width, mask
+        )
+        return hidden + self.mlp(self.post_attention_layernorm(hidden))
+
 
 class _Decoder(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, options: ModelOptions):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList(_DecoderLayer(config) for _ in range(config.num_hidden_layers))
-        self.norm = _RMSNorm(config)
+        self.layers = nn.ModuleList(
+            _DecoderLayer(config, options) for _ in range(config.num_hidden_layers)
+        )
+        self.norm = _RMSNorm(config, options.fused_norm)
+        self._weight_map = {}
 
 
 class QwenModel(nn.Module):
     """Inference-only Qwen2.5 model with a caller-managed cache per request slot."""
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, options: ModelOptions | None = None):
         super().__init__()
         self.config = config
-        self.model = _Decoder(config)
+        self.options = options or ModelOptions()
+        self.model = _Decoder(config, self.options)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self._weight_map = {}
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
+        self._rope_cos: Tensor | None = None
+        self._rope_sin: Tensor | None = None
+        self._columns: dict[int, Tensor] = {}
 
     @property
     def device(self) -> torch.device:
@@ -292,6 +406,7 @@ class QwenModel(nn.Module):
         path: str | Path,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.float32,
+        options: ModelOptions | None = None,
     ) -> "QwenModel":
         """Load an unsharded or indexed sharded safetensors checkpoint."""
         if not dtype.is_floating_point:
@@ -314,11 +429,15 @@ class QwenModel(nn.Module):
             shards = ["model.safetensors"]
 
         with torch.device("meta"):
-            model = cls(config).to(dtype=dtype)
+            model = cls(config, options).to(dtype=dtype)
         model.to_empty(device=device)
         if config.tie_word_embeddings:
             model.lm_head.weight = model.model.embed_tokens.weight
         parameters = dict(model.named_parameters(remove_duplicate=False))
+        targets = model.weight_targets()
+        for source, (target, _) in targets.items():
+            if target not in parameters:
+                raise ValueError(f"Checkpoint tensor {source} has no destination parameter")
 
         seen = set()
         for shard in shards:
@@ -328,11 +447,13 @@ class QwenModel(nn.Module):
                         raise ValueError(f"Duplicate checkpoint tensor {name}")
                     if weight_map is not None and weight_map.get(name) != shard:
                         raise ValueError(f"Checkpoint index does not match the shard for {name}")
-                    if name not in parameters:
+                    if name not in targets:
                         raise ValueError(f"Unexpected checkpoint tensor {name}")
-                    parameter = parameters[name]
+                    target, rows = targets[name]
+                    parameter = parameters[target]
                     tensor = weights.get_tensor(name)
-                    if tensor.shape != parameter.shape or not tensor.is_floating_point():
+                    expected = parameter[rows[0] : rows[1]] if rows is not None else parameter
+                    if tensor.shape != expected.shape or not tensor.is_floating_point():
                         raise ValueError(f"Invalid checkpoint tensor {name}")
                     # The embedding is canonical when a tied checkpoint stores both names.
                     if not (
@@ -340,7 +461,10 @@ class QwenModel(nn.Module):
                         and name == "lm_head.weight"
                         and "model.embed_tokens.weight" in seen
                     ):
-                        parameter.copy_(tensor)
+                        if rows is None:
+                            parameter.copy_(tensor)
+                        else:
+                            parameter[rows[0] : rows[1]].copy_(tensor)
                     seen.add(name)
 
         if weight_map is not None and seen != weight_map.keys():
@@ -348,10 +472,32 @@ class QwenModel(nn.Module):
         tied_names = {"lm_head.weight", "model.embed_tokens.weight"}
         if config.tie_word_embeddings and seen.intersection(tied_names):
             seen.update(tied_names)
-        missing = parameters.keys() - seen
+        covered = {targets[name] for name in seen}
+        missing = set(targets.values()) - covered
         if missing:
-            raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(missing))}")
+            raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(m[0] for m in missing))}")
         return model.eval()
+
+    def weight_targets(self) -> dict[str, tuple[str, tuple[int, int] | None]]:
+        """Map every checkpoint tensor name onto a parameter, plus an optional row span.
+
+        Fused projections have no checkpoint of their own, so their destination
+        parameters are removed from the candidate set; only the source names
+        they replace are accepted.
+        """
+        targets: dict[str, tuple[str, tuple[int, int] | None]] = {
+            name: (name, None) for name, _ in self.named_parameters(remove_duplicate=False)
+        }
+        for module_name, module in self.named_modules():
+            weight_map = getattr(module, "_weight_map", None)
+            if not weight_map:
+                continue
+            prefix = f"{module_name}." if module_name else ""
+            for destination, _, _ in set(weight_map.values()):
+                targets.pop(f"{prefix}{destination}", None)
+            for leaf, (target, start, stop) in weight_map.items():
+                targets[f"{prefix}{leaf}"] = (f"{prefix}{target}", (start, stop))
+        return targets
 
     def allocate_cache(self, slots: int, capacity: int, *, decode_kv: str = "gather") -> KVCache:
         config = self.config
@@ -362,6 +508,89 @@ class QwenModel(nn.Module):
         if decode_kv not in ("gather", "view"):
             raise ValueError("decode_kv must be gather or view")
         return KVCache(keys, torch.zeros_like(keys), decode_kv)
+
+    # -- rotary tables -----------------------------------------------------
+    def rope_tables(self) -> tuple[Tensor, Tensor]:
+        """Positions x head-size rotary tables.
+
+        The float32 angles reproduce the earlier per-call computation exactly,
+        so the gather, view and graph paths share one numerical definition.
+        """
+        if self._rope_cos is None or self._rope_cos.device != self.device:
+            indices = torch.arange(0, self.config.head_dim, 2, device=self.device, dtype=torch.float32)
+            inverse = 1.0 / (self.config.rope_theta ** (indices / self.config.head_dim))
+            positions = torch.arange(
+                self.config.max_position_embeddings, device=self.device, dtype=torch.float32
+            )
+            angles = positions[:, None] * inverse
+            angles = torch.cat((angles, angles), dim=-1)
+            self._rope_cos = angles.cos().to(self.dtype)
+            self._rope_sin = angles.sin().to(self.dtype)
+        return self._rope_cos, self._rope_sin
+
+    def column_index(self, width: int) -> Tensor:
+        """Cached position columns for a fixed padded prefix width."""
+        cached = self._columns.get(width)
+        if cached is None or cached.device != self.device:
+            cached = torch.arange(width, device=self.device, dtype=torch.long)
+            self._columns[width] = cached
+        return cached
+
+    def _rope_at(self, positions: Tensor) -> tuple[Tensor, Tensor]:
+        cos, sin = self.rope_tables()
+        flat = positions.reshape(-1)
+        shape = (*positions.shape, 1, cos.shape[-1])
+        return (
+            cos.index_select(0, flat).view(shape),
+            sin.index_select(0, flat).view(shape),
+        )
+
+    @torch.inference_mode()
+    def decode_static(
+        self,
+        tokens: Tensor,
+        cache: KVCache,
+        slots: Tensor,
+        positions: Tensor,
+        width: int,
+        out: Tensor,
+        *,
+        logits: Tensor | None = None,
+    ) -> None:
+        """Greedy one-token step over fixed shapes for CUDA graph replay.
+
+        ``tokens``, ``slots`` and ``positions`` are stable device buffers the
+        caller rewrites in place before each replay. ``width`` is a padded
+        prefix width that must cover every position plus one.
+        """
+        if tokens.ndim != 1 or slots.shape != tokens.shape or positions.shape != tokens.shape:
+            raise ValueError("Decode graph inputs must be flat tensors of equal length")
+        if tokens.numel() != cache.keys.shape[1]:
+            raise ValueError("A decode graph batch must cover the whole KV slot axis")
+        if positions.numel() and int(positions.max()) >= width:
+            raise ValueError("Padded prefix width must exceed every position")
+        columns = self.column_index(width)
+        # A boolean mask keeps the same convention as the eager path and lets
+        # SDPA reach its fused attention kernel instead of its math fallback.
+        mask = (columns[None, :] <= positions[:, None])[:, None, None, :]
+        cos, sin = self._rope_at(positions[:, None])
+        hidden = self.model.embed_tokens(tokens).unsqueeze(1)
+        for index, layer in enumerate(self.model.layers):
+            hidden = layer.decode(
+                hidden,
+                cos,
+                sin,
+                cache.keys[index],
+                cache.values[index],
+                slots,
+                positions,
+                width,
+                mask,
+            )
+        scores = self.lm_head(self.model.norm(hidden[:, 0]))
+        if logits is not None:
+            logits.copy_(scores)
+        out.copy_(scores.argmax(-1))
 
     @torch.inference_mode()
     def forward(
@@ -474,12 +703,7 @@ class QwenModel(nn.Module):
         if not torch.all(valid):
             input_ids = input_ids.masked_fill(~valid.to(device, non_blocking=True), 0)
         hidden = self.model.embed_tokens(input_ids)
-        frequency_indices = torch.arange(0, self.config.head_dim, 2, device=device, dtype=torch.float32)
-        inv_freq = 1.0 / (self.config.rope_theta ** (frequency_indices / self.config.head_dim))
-        angles = device_positions.float()[:, :, None] * inv_freq
-        angles = torch.cat((angles, angles), dim=-1).unsqueeze(2)
-        cos = angles.cos().to(self.dtype)
-        sin = angles.sin().to(self.dtype)
+        cos, sin = self._rope_at(device_positions)
         for layer_index, layer in enumerate(self.model.layers):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
         if output_rows == []:
