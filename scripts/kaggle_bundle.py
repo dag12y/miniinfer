@@ -24,6 +24,7 @@ def build(owner, harness, output, revision, mode):
     files = [
         ROOT / "pyproject.toml",
         ROOT / "LICENSE",
+        ROOT / "README.md",
         ROOT / "scripts/kaggle_run.py",
         ROOT / "scripts/profile_cuda.py",
         ROOT / "scripts/bench_http.py",
@@ -44,11 +45,13 @@ def build(owner, harness, output, revision, mode):
         for path in files:
             add(path.relative_to(ROOT), path.read_bytes())
         add("bench.py", harness_bytes)
-        head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-        dirty = subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True)
+        head = dirty = None
+        if (ROOT / ".git").exists():
+            head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+            dirty = bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True))
         manifest = {
             "git_head": head,
-            "working_tree_modified": bool(dirty),
+            "working_tree_modified": dirty,
             "harness_sha256": HARNESS_SHA,
             "files": {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         }

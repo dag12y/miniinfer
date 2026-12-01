@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "miniinfer"
 version = "0.1.0.dev0"
 description = "GPU-first Qwen2.5 inference with replica-local scheduling"
 requires-python = ">=3.11"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+readme = "README.md"
 dependencies = ["torch>=2.5", "safetensors>=0.4.5", "transformers>=4.48,<6"]
 
 [project.optional-dependencies]

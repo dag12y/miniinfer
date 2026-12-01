@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import importlib.metadata
 import json
 import os
 import shlex
@@ -140,7 +141,10 @@ def main(mode, revision, model_dir):
     ):
         raise RuntimeError(f"Expected two T4 GPUs, got {hw['cuda_devices']}")
     check(["nvidia-smi"], "nvidia-smi")
-    check([sys.executable, "-m", "pip", "freeze"], "packages")
+    save(
+        "packages.json",
+        {dist.metadata["Name"]: dist.version for dist in importlib.metadata.distributions()},
+    )
     env = dict(
         os.environ, OMP_NUM_THREADS="1", TOKENIZERS_PARALLELISM="false", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"
     )
@@ -177,7 +181,11 @@ def main(mode, revision, model_dir):
         ),
     )
     require_gpu_tests(
-        "full-gpu-parity", "tests/test_real_model.py", environment=dict(env, MINIINFER_MODEL_PATH=model_dir, MINIINFER_PARITY_REPORT=str(OUT / "agreement.json"))
+        "full-gpu-parity",
+        "tests/test_real_model.py",
+        environment=dict(
+            env, MINIINFER_MODEL_PATH=model_dir, MINIINFER_PARITY_REPORT=str(OUT / "agreement.json")
+        ),
     )
     if mode == "validate":
         return
