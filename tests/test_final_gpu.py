@@ -72,7 +72,7 @@ def test_candidate_on_pinned_checkpoint():
     # a different request decodes, then cancel it and reuse the released slot.
     shared = prompts[0][:-5] + tokenizer(" Count the examples." * 70)["input_ids"]
     first, second = shared + prompts[0][-5:], shared + prompts[1][-5:]
-    engine.submit("first", first, 20, eos)
+    engine.submit("first", first, 20)
     while not (initial := engine.step()):
         assert engine.has_work
     assert initial[0].finish_reason is None

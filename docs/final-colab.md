@@ -34,8 +34,8 @@ with zipfile.ZipFile(io.BytesIO(raw)) as archive:
 ## Cell 2 · Run all stages
 
 To preserve results across VM reclamation, mount Google Drive before this cell
-with `from google.colab import drive; drive.mount("/content/drive")` using
-separate Python lines. If already mounted, the cell creates a unique mirror.
+by importing `drive` from `google.colab` and calling
+`drive.mount("/content/drive")`. The cell creates a unique mirror on a mounted drive.
 
 ```python
 cmd = [sys.executable, "-u", "-m", "scripts.final_run", "--minutes", "55"]

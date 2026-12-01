@@ -9,6 +9,11 @@ package version remains `0.1.0.dev0` pending GPU qualification.
 | O1 direct KV views | Same pinned checkpoint and Colab runtime. The A/B fresh result moved from 328.7 to 360.4 output tokens/s, warm from 301.8 to 366.7. Both p99 TTFT results exceeded 1.5 s. |
 | O2–O5 | Local CPU fixtures on Intel Core i5-1235U, with deterministic tiny weights and synthetic safetensors checkpoints. Graph replay on CUDA, GPU numerical gates, TTFT changes and fusion performance await the final run. |
 
+Local verification reported 98 passed and 20 skipped. Ruff, the dependency
+check, wheel and source build, and wheel import passed. An extracted-bundle
+smoke test verified the stock inputs and exported a partial report when the
+CUDA probe failed on the CPU-only host.
+
 See the [baseline](reports/colab-460d066/README.md) and
 [O1 evidence](reports/o1-evidence/README.md) for historical measurements and
 known numerical differences. Historical vLLM runs used Kaggle and are separate

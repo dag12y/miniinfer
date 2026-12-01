@@ -443,8 +443,8 @@ def suite(args):
         screened = [arm for arm in ARMS if summary["arms"][arm]["gate"]["status"] == "passed"
                     and run("screen", arm)]
         # Retain the control for full comparison even if its short screen failed.
-        finalists = sorted((arm for arm in screened if arm != "control"),
-                           key=lambda arm: screen_key(out, arm))[:2]
+        summary["screen_ranked"] = sorted(screened, key=lambda arm: screen_key(out, arm))
+        finalists = [arm for arm in summary["screen_ranked"] if arm != "control"][:2]
         summary["finalists"] = ([] if summary["control_failed"] else ["control"]) + finalists
         # The official HF baseline was 24/50 on the same dev set in competition M2.
         # Recompute on this runtime when possible; keep the stronger of the two floors.
@@ -464,8 +464,14 @@ def suite(args):
         save("full-ranking")
         for arm in summary["finalists"]:
             row = next((r for r in summary["full_results"] if r["arm"] == arm), None)
-            if (row is None or deadline - time.monotonic() < TIMEOUT["full"] + 2 * TIMEOUT["profile"]
-                    or abs(row["phases"]["fresh"]["ttft_p99_s"] - TTFT_LIMIT) > 0.12):
+            if row is None or deadline - time.monotonic() < TIMEOUT["full"] + 2 * TIMEOUT["profile"]:
+                continue
+            fresh, warm = row["phases"]["fresh"], row["phases"]["warm"]
+            borderline = abs(fresh["ttft_p99_s"] - TTFT_LIMIT) <= 0.12
+            variable = max(fresh["output_tok_s"], warm["output_tok_s"]) > (
+                1.35 * min(fresh["output_tok_s"], warm["output_tok_s"])
+            )
+            if not (borderline or variable):
                 continue
             row["stable"] = False
             if run("full", arm, "-repeat"):

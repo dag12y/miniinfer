@@ -159,7 +159,8 @@ def test_serving_matches_with_decode_graphs(tiny_chat_model, engine_config, opti
     assert graphed == plain
 
 
-def test_generation_config_stop_token_is_counted_without_text(tiny_chat_model, engine_config):
+def test_generation_config_stop_token_is_counted_without_text(tiny_chat_model, engine_config, monkeypatch):
+    monkeypatch.setenv("MINIINFER_TOKEN_AUDIT", "1")
     model_dir, save_model = tiny_chat_model
     save_model(5)
     app = create_app(model_dir, ["cpu"], engine_config, model_name="tiny-chat")
@@ -170,6 +171,8 @@ def test_generation_config_stop_token_is_counted_without_text(tiny_chat_model, e
         assert body["choices"][0]["message"]["content"] == ""
         assert body["choices"][0]["finish_reason"] == "stop"
         assert body["usage"]["completion_tokens"] == 1
+        (entry,) = client.get("/metrics").json()["replicas"][0]["token_audit"]
+        assert entry[-1] == replicas._token_digest([5])
 
 
 def _controlled_worker(model_dir, device, config, incoming, outgoing):
