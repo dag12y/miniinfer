@@ -1,0 +1,378 @@
+"""Process-isolated model replicas and the asynchronous request router."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import multiprocessing as mp
+import signal
+from dataclasses import dataclass, field
+from pathlib import Path
+from queue import Empty
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from miniinfer.engine import EngineConfig
+
+logger = logging.getLogger(__name__)
+
+
+class WorkerUnavailable(RuntimeError):
+    pass
+
+
+class ReplicaBusy(RuntimeError):
+    pass
+
+
+class InvalidGeneration(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class GenerationRequest:
+    request_id: str
+    messages: list[dict[str, str]]
+    max_new_tokens: int
+    template_kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GenerationEvent:
+    text: str
+    completion_tokens: int
+    finish_reason: str | None = None
+
+
+@dataclass
+class _Decoding:
+    token_ids: list[int] = field(default_factory=list)
+    text: str = ""
+    completion_tokens: int = 0
+
+    def event(self, tokenizer, token_id: int | None, finish_reason: str | None, eos_ids):
+        if token_id is not None:
+            self.completion_tokens += 1
+            if token_id not in eos_ids:
+                self.token_ids.append(token_id)
+        decoded = tokenizer.decode(
+            self.token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        # A token can end in the middle of a UTF-8 code point. Wait for the
+        # following bytes before streaming its replacement character.
+        if finish_reason is None:
+            decoded = decoded.rstrip("\ufffd")
+        if not decoded.startswith(self.text):
+            raise RuntimeError("Tokenizer rewrote text already sent to the client")
+        delta = decoded[len(self.text) :]
+        self.text = decoded
+        return GenerationEvent(delta, self.completion_tokens, finish_reason)
+
+
+def _read_eos_ids(model_dir: str, tokenizer) -> tuple[int, ...]:
+    for file in ("generation_config.json", "config.json"):
+        path = Path(model_dir) / file
+        if path.is_file():
+            eos = json.loads(path.read_text(encoding="utf-8")).get("eos_token_id")
+            if eos is not None:
+                return (eos,) if isinstance(eos, int) else tuple(eos)
+    eos = tokenizer.eos_token_id
+    return () if eos is None else (eos,)
+
+
+def _work(model_dir, device, config, incoming, outgoing):
+    # The parent coordinates shutdown. A terminal Ctrl-C also reaches all of
+    # its children when the server shares the terminal's process group.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        import torch
+        from transformers import AutoTokenizer
+
+        from miniinfer.engine import Engine
+
+        torch_device = torch.device(device)
+        tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        eos_ids = _read_eos_ids(model_dir, tokenizer)
+        engine = Engine.from_pretrained(model_dir, device, config)
+        active: dict[str, _Decoding] = {}
+        outgoing.send(("ready", None, None))
+        while True:
+            for index in range(64):
+                try:
+                    command, request_id, payload = incoming.get(
+                        block=index == 0 and not engine.has_work
+                    )
+                except Empty:
+                    break
+                if command == "stop":
+                    return
+                if command == "cancel":
+                    if active.pop(request_id, None) is not None:
+                        engine.cancel(request_id)
+                    outgoing.send(("cancelled", request_id, None))
+                elif command == "metrics":
+                    metrics = dict(engine.metrics())
+                    if torch_device.type == "cuda":
+                        metrics.update(
+                            peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                            peak_reserved_bytes=torch.cuda.max_memory_reserved(device),
+                        )
+                    outgoing.send(("metrics", request_id, metrics))
+                elif command == "generate":
+                    if len(active) >= config.max_queue:
+                        outgoing.send(("busy", request_id, "Replica queue is full"))
+                        continue
+                    try:
+                        prompt = tokenizer.apply_chat_template(
+                            payload.messages,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            **payload.template_kwargs,
+                        )
+                        # Match baseline_server.py's render-then-tokenize path.
+                        prompt_ids = tokenizer(prompt)["input_ids"]
+                    except Exception as exc:
+                        outgoing.send(("rejected", request_id, f"Could not render chat: {exc}"))
+                        continue
+                    try:
+                        engine.submit(request_id, prompt_ids, payload.max_new_tokens, eos_ids)
+                    except ValueError as exc:
+                        outgoing.send(("rejected", request_id, str(exc)))
+                        continue
+                    active[request_id] = _Decoding()
+                    outgoing.send(("accepted", request_id, len(prompt_ids)))
+
+            if not engine.has_work:
+                continue
+            events = []
+            for event in engine.step():
+                decoding = active[event.request_id]
+                chunk = decoding.event(tokenizer, event.token_id, event.finish_reason, eos_ids)
+                if chunk.text or chunk.finish_reason is not None:
+                    events.append((event.request_id, chunk))
+                if chunk.finish_reason is not None:
+                    del active[event.request_id]
+            if events:
+                outgoing.send(("events", None, events))
+    except Exception as exc:
+        logger.exception("Replica on %s failed", device)
+        outgoing.send(("failed", None, f"{device}: {exc}"))
+
+
+@dataclass
+class Job:
+    replica_index: int
+    admission: asyncio.Future[int]
+    events: asyncio.Queue[GenerationEvent | WorkerUnavailable] = field(default_factory=asyncio.Queue)
+    cancelled: bool = False
+
+
+@dataclass
+class _Replica:
+    device: str
+    process: Any
+    incoming: Any
+    outgoing: Any
+    ready: asyncio.Future[None]
+    reader: asyncio.Task | None = None
+    pending: int = 0
+    failure: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.ready.done() and self.failure is None and self.process.is_alive()
+
+
+class ReplicaPool:
+    def __init__(self, model_dir: str, devices, config: EngineConfig):
+        self.model_dir = model_dir
+        self.devices = tuple(devices)
+        if not self.devices:
+            raise ValueError("At least one replica device is required")
+        self.config = config
+        self._replicas: list[_Replica] = []
+        self._jobs: dict[str, Job] = {}
+        self._metrics: dict[int, asyncio.Future] = {}
+        self._next_replica = 0
+        self._closing = False
+
+    async def start(self) -> None:
+        context = mp.get_context("spawn")
+        loop = asyncio.get_running_loop()
+        try:
+            for index, device in enumerate(self.devices):
+                incoming = context.Queue()
+                # Closing the parent's writer makes worker exit visible even
+                # if the worker is killed in the middle of sending an event.
+                outgoing, sender = context.Pipe(duplex=False)
+                process = context.Process(
+                    target=_work,
+                    name=f"miniinfer-{index}-{device}",
+                    args=(self.model_dir, device, self.config, incoming, sender),
+                )
+                replica = _Replica(device, process, incoming, outgoing, loop.create_future())
+                self._replicas.append(replica)
+                try:
+                    process.start()
+                finally:
+                    sender.close()
+                replica.reader = asyncio.create_task(self._read(index, replica))
+            await asyncio.gather(*(replica.ready for replica in self._replicas))
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _read(self, index: int, replica: _Replica) -> None:
+        while True:
+            try:
+                message = await asyncio.to_thread(self._receive, replica.outgoing)
+                if message is None:
+                    continue
+            except (OSError, EOFError):
+                code = replica.process.exitcode
+                reason = f"{replica.device} exited"
+                message = ("failed", None, reason if code is None else f"{reason} ({code})")
+            kind, request_id, payload = message
+            if kind == "failed":
+                self._fail(index, replica, payload)
+                return
+            if kind == "ready":
+                if not replica.ready.done():
+                    replica.ready.set_result(None)
+            elif kind == "events":
+                for event_id, event in payload:
+                    job = self._jobs.get(event_id)
+                    if job is not None:
+                        if not job.cancelled:
+                            job.events.put_nowait(event)
+                        if event.finish_reason is not None:
+                            self._release(event_id)
+            elif kind == "metrics":
+                future = self._metrics.pop(index, None)
+                if future is not None and not future.done():
+                    future.set_result(payload)
+            elif (job := self._jobs.get(request_id)) is not None:
+                if kind == "accepted":
+                    if not job.admission.done():
+                        job.admission.set_result(payload)
+                elif kind in {"rejected", "busy"}:
+                    if not job.admission.done():
+                        exc_type = InvalidGeneration if kind == "rejected" else ReplicaBusy
+                        job.admission.set_exception(exc_type(payload))
+                    self._release(request_id)
+                elif kind == "cancelled":
+                    self._release(request_id)
+
+    @staticmethod
+    def _receive(connection):
+        if connection.poll(0.2):
+            return connection.recv()
+
+    def _fail(self, index: int, replica: _Replica, message: str) -> None:
+        replica.failure = message
+        error = WorkerUnavailable(message)
+        if not replica.ready.done():
+            replica.ready.set_exception(error)
+        future = self._metrics.pop(index, None)
+        if future is not None and not future.done():
+            future.set_result({})
+        for request_id, job in list(self._jobs.items()):
+            if job.replica_index != index:
+                continue
+            if not job.admission.done():
+                job.admission.set_exception(error)
+            elif not job.cancelled and not job.admission.cancelled():
+                job.events.put_nowait(error)
+            self._release(request_id)
+
+    def submit(self, request: GenerationRequest) -> Job:
+        if self._closing:
+            raise WorkerUnavailable("Replica pool is shutting down")
+        if request.request_id in self._jobs:
+            raise ValueError(f"Request {request.request_id!r} is already pending")
+        count = len(self._replicas)
+        available = [index for index in range(count) if self._replicas[index].available]
+        if not available:
+            raise WorkerUnavailable("No model replica is ready")
+        index = min(
+            available,
+            key=lambda i: (self._replicas[i].pending, (i - self._next_replica) % count),
+        )
+        replica = self._replicas[index]
+        if replica.pending >= self.config.max_queue:
+            raise ReplicaBusy("All ready replica queues are full")
+        self._next_replica = (index + 1) % count
+        job = Job(index, asyncio.get_running_loop().create_future())
+        self._jobs[request.request_id] = job
+        replica.pending += 1
+        replica.incoming.put(("generate", request.request_id, request))
+        return job
+
+    def _release(self, request_id: str) -> Job | None:
+        job = self._jobs.pop(request_id, None)
+        if job is not None:
+            self._replicas[job.replica_index].pending -= 1
+        return job
+
+    def cancel(self, request_id: str) -> None:
+        job = self._jobs.get(request_id)
+        if job is not None and not job.cancelled:
+            job.cancelled = True
+            job.admission.cancel()
+            replica = self._replicas[job.replica_index]
+            if replica.available:
+                replica.incoming.put(("cancel", request_id, None))
+
+    def status(self) -> list[dict]:
+        return [
+            {
+                "device": replica.device,
+                "pid": replica.process.pid,
+                "ready": replica.available,
+                "pending": replica.pending,
+                "failure": replica.failure,
+            }
+            for replica in self._replicas
+        ]
+
+    async def metrics(self) -> list[dict]:
+        futures = []
+        for index, replica in enumerate(self._replicas):
+            future = self._metrics.get(index)
+            if replica.available and future is None:
+                future = asyncio.get_running_loop().create_future()
+                self._metrics[index] = future
+                replica.incoming.put(("metrics", None, None))
+            futures.append(future)
+        details = [await asyncio.shield(future) if future is not None else {} for future in futures]
+        return [{**status, **detail} for status, detail in zip(self.status(), details)]
+
+    async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        for replica in self._replicas:
+            if replica.process.pid is not None and replica.process.is_alive():
+                replica.incoming.put(("stop", None, None))
+        for index, replica in enumerate(self._replicas):
+            if replica.process.pid is not None:
+                await asyncio.to_thread(self._join, replica.process)
+            if replica.reader is not None:
+                await replica.reader
+            replica.ready.cancel()
+            self._fail(index, replica, "Replica pool has shut down")
+            # A failed process may leave unsent commands in the parent's feeder.
+            replica.incoming.cancel_join_thread()
+            replica.incoming.close()
+            replica.outgoing.close()
+
+    @staticmethod
+    def _join(process) -> None:
+        process.join(timeout=5)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+        if process.is_alive():
+            process.kill()
+            process.join()
