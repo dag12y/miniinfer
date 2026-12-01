@@ -35,7 +35,6 @@ class GenerationRequest:
     request_id: str
     messages: list[dict[str, str]]
     max_new_tokens: int
-    template_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -106,6 +105,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                 except Empty:
                     break
                 if command == "stop":
+                    outgoing.send(("stopped", None, None))
                     return
                 if command == "cancel":
                     if active.pop(request_id, None) is not None:
@@ -128,7 +128,6 @@ def _work(model_dir, device, config, incoming, outgoing):
                             payload.messages,
                             tokenize=False,
                             add_generation_prompt=True,
-                            **payload.template_kwargs,
                         )
                         # Match baseline_server.py's render-then-tokenize path.
                         prompt_ids = tokenizer(prompt)["input_ids"]
@@ -178,6 +177,7 @@ class _Replica:
     reader: asyncio.Task | None = None
     pending: int = 0
     failure: str | None = None
+    stopped: bool = False
 
     @property
     def available(self) -> bool:
@@ -240,6 +240,8 @@ class ReplicaPool:
             if kind == "ready":
                 if not replica.ready.done():
                     replica.ready.set_result(None)
+            elif kind == "stopped":
+                replica.stopped = True
             elif kind == "events":
                 for event_id, event in payload:
                     job = self._jobs.get(event_id)
@@ -321,7 +323,7 @@ class ReplicaPool:
             job.cancelled = True
             job.admission.cancel()
             replica = self._replicas[job.replica_index]
-            if replica.available:
+            if not self._closing and replica.available:
                 replica.incoming.put(("cancel", request_id, None))
 
     def status(self) -> list[dict]:
@@ -340,7 +342,7 @@ class ReplicaPool:
         futures = []
         for index, replica in enumerate(self._replicas):
             future = self._metrics.get(index)
-            if replica.available and future is None:
+            if not self._closing and replica.available and future is None:
                 future = asyncio.get_running_loop().create_future()
                 self._metrics[index] = future
                 replica.incoming.put(("metrics", None, None))
@@ -362,9 +364,13 @@ class ReplicaPool:
                 await replica.reader
             replica.ready.cancel()
             self._fail(index, replica, "Replica pool has shut down")
+            incoming, replica.incoming = replica.incoming, None
             # A failed process may leave unsent commands in the parent's feeder.
-            replica.incoming.cancel_join_thread()
-            replica.incoming.close()
+            if not replica.stopped:
+                incoming.cancel_join_thread()
+            incoming.close()
+            if replica.stopped:
+                await asyncio.to_thread(incoming.join_thread)
             replica.outgoing.close()
 
     @staticmethod

@@ -118,9 +118,12 @@ def test_chat_and_streaming_against_real_worker(tiny_chat_model, engine_config):
 
         assert client.post(url, json={**_chat(), "max_tokens": 99}).status_code == 400
         assert client.post(url, json={**_chat(), "temperature": 0.5}).status_code == 400
+        assert client.post(url, json={**_chat(), "top_p": 0.5}).status_code == 400
+        assert client.post(url, json={**_chat(), "top_k": 4}).status_code == 400
         assert client.post(url, json={**_chat(), "messages": []}).status_code == 400
         override = {"chat_template_kwargs": {"chat_template": "alternate template"}}
         assert client.post(url, json={**_chat(), **override}).status_code == 400
+        assert client.post(url, json={**_chat(), "tokenizer": "alternate"}).status_code == 400
         assert client.post(url, json={**_chat(), "model": "missing"}).status_code == 404
         assert client.get("/metrics").json()["replicas"][0]["pending"] == 0
     assert not app.state.pool.status()[0]["ready"]
@@ -145,6 +148,7 @@ def _controlled_worker(model_dir, device, config, incoming, outgoing):
     while True:
         command, request_id, payload = incoming.get()
         if command == "stop":
+            outgoing.send(("stopped", None, None))
             return
         if command == "generate":
             if payload.messages[0]["content"] == "crash":

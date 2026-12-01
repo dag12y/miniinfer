@@ -8,13 +8,13 @@ import time
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
 from miniinfer.engine import EngineConfig
@@ -38,16 +38,17 @@ class _StreamOptions(BaseModel):
 
 
 class _ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     messages: list[_Message] = Field(min_length=1)
     max_tokens: int | None = Field(default=None, gt=0, strict=True)
     max_completion_tokens: int | None = Field(default=None, gt=0, strict=True)
     temperature: Literal[0] | None = 0
-    top_p: float | None = Field(default=None, gt=0, le=1)
+    top_p: Literal[1] | None = None
     n: Literal[1] | None = 1
     stream: bool = False
     stream_options: _StreamOptions | None = None
-    chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
     stop: None = None
 
 
@@ -184,20 +185,12 @@ def create_app(
             return _error("stream_options requires stream=true", 400)
         if body.max_tokens is not None and body.max_completion_tokens is not None:
             return _error("Specify one of max_tokens or max_completion_tokens", 400)
-        reserved = {
-            "chat_template", "conversation", "tokenize", "add_generation_prompt",
-            "continue_final_message",
-        }
-        if reserved.intersection(body.chat_template_kwargs):
-            return _error("chat_template_kwargs cannot override generation prompt settings", 400)
-
         request_id = f"chatcmpl-{uuid4().hex}"
         metadata = {"id": request_id, "created": int(time.time()), "model": model_name}
         generation = GenerationRequest(
             request_id,
             [message.model_dump() for message in body.messages],
             body.max_completion_tokens or body.max_tokens or 256,
-            body.chat_template_kwargs,
         )
         pool = app.state.pool
         try:
