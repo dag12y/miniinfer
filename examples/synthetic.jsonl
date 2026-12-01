@@ -1,0 +1,2 @@
+{"id":"example-1","messages":[{"role":"system","content":"Answer in plain English."},{"role":"user","content":"What makes a rainbow?"}],"max_tokens":32}
+{"id":"example-2","messages":[{"role":"system","content":"Answer in plain English."},{"role":"user","content":"Why is the sky blue?"}],"max_tokens":32}
