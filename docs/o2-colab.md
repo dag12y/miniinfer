@@ -78,7 +78,8 @@ subprocess.run([sys.executable, "-u", "scripts/o2_run.py", str(previous)], cwd=o
 
 Roughly half an hour on a T4. Progress streams one line per arm and phase. Each arm
 is written to `results/arms.json` as soon as it finishes, so an interrupted run
-still leaves usable evidence.
+still leaves usable evidence. The runner refuses to start if the extracted
+directory already contains a `results/`; extract the bundle again for a clean rerun.
 
 ### Cell 4 · download
 
@@ -136,7 +137,9 @@ An independent batched HF greedy pass scores the same 50 questions afterwards.
 
 A capture that silently failed is visible as a non-zero `graph_failure` or a large
 `graph_fallback_steps` with no drop in decode step time; treat such an arm as
-unmeasured rather than as a regression. A real graph win shows up first in
+unmeasured rather than as a regression. An arm whose offline screen could not run
+keeps its timed numbers and records `screen.error` instead, and its entry is then
+missing from `screen_decode_step_median_ms`. A real graph win shows up first in
 `decode_step_median_ms` at batch 1, because that batch carries almost no
 arithmetic.
 

@@ -123,10 +123,11 @@ def screen(kr, paths, model_path, name, flags, dest, env):
     return report
 
 
-def trial(bench, kr, paths, model_path, name, flags, workload, dev, env):
+def trial(bench, kr, model_path, name, flags, workload, dev, env):
     dest = OUT / name
     dest.mkdir()
     url = "http://127.0.0.1:8000"
+    print(name, "flags", flags, flush=True)
     origin = subprocess.check_output(
         [sys.executable, "-c", "import miniinfer;print(miniinfer.__file__)"], env=env, cwd=ROOT, text=True
     ).strip()
@@ -154,7 +155,6 @@ def trial(bench, kr, paths, model_path, name, flags, workload, dev, env):
             grade = score(bench, dev, predictions)
             write(dest / f"dev-{phase}.json", grade)
             result[phase]["accuracy"] = grade["accuracy"]
-    result["screen"] = screen(kr, paths, model_path, name, flags, dest, env)
     return result
 
 
@@ -200,6 +200,7 @@ def hf_dev(bench, path, dev):
 def compare(results):
     out = {}
     control = results["control"]
+    control_screen = control.get("screen", {}).get("decode_step_median_ms", {})
     for name in [n for n, _ in ARMS if n in results]:
         out[name] = {
             phase: {
@@ -209,10 +210,11 @@ def compare(results):
             }
             for phase, _ in PHASES
         }
+        screen_ms = results[name].get("screen", {}).get("decode_step_median_ms", {})
         out[name]["screen_decode_step_median_ms"] = {
-            str(batch): round(results[name]["screen"]["decode_step_median_ms"][str(batch)]
-                              - control["screen"]["decode_step_median_ms"][str(batch)], 3)
+            str(batch): round(screen_ms[str(batch)] - control_screen[str(batch)], 3)
             for batch in (1, 8, 16, 32)
+            if str(batch) in screen_ms and str(batch) in control_screen
         }
     return out
 
@@ -253,7 +255,15 @@ def experiment(base):
     results = {}
     for name, flags in ARMS:
         kr.OUT = OUT / name
-        results[name] = trial(bench, kr, paths, path, name, flags, workload, dev, env)
+        results[name] = trial(bench, kr, path, name, flags, workload, dev, env)
+        write(OUT / "arms.json", results)
+        # Time the offline decode step afterwards, so a screening failure on one
+        # batch size cannot discard an arm's timed passes.
+        try:
+            results[name]["screen"] = screen(kr, paths, path, name, flags, OUT / name, env)
+        except Exception:
+            results[name]["screen"] = {"error": traceback.format_exc()[-2000:]}
+            print(name, "screen failed; kept the timed evidence", flush=True)
         write(OUT / "arms.json", results)
     write(OUT / "arm-deltas.json", compare(results))
     print(json.dumps(compare(results), indent=2), flush=True)
@@ -285,6 +295,8 @@ def verify(base, manifest):
 
 
 def main(base):
+    if OUT.exists():
+        raise SystemExit(f"{OUT} already exists; extract the bundle into a clean directory and rerun")
     OUT.mkdir()
     try:
         manifest = json.loads((ROOT / "o2-manifest.json").read_text())

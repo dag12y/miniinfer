@@ -9,3 +9,5 @@ build/
 artifacts/
 .kaggle/
 *.safetensors
+results/
+miniinfer-*-results.zip
