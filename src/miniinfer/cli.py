@@ -22,6 +22,12 @@ def main():
         p.add_argument("--kv-backend", choices=("contiguous", "paged"), default="contiguous")
         p.add_argument("--decode-kv", choices=("gather", "view"), default="gather")
         p.add_argument("--block-size", type=int, default=32)
+        p.add_argument("--fused-norm", action="store_true", help="Use the fused RMSNorm kernel")
+        p.add_argument("--fused-qkv", action="store_true", help="Pack query, key and value projections")
+        p.add_argument("--fused-mlp", action="store_true", help="Pack the gate and up projections")
+        p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
+        p.add_argument("--graph-max-shapes", type=int, default=16)
+        p.add_argument("--no-instrument", action="store_true", help="Skip per-request latency samples")
         if name == "serve":
             p.add_argument("--devices", default="cuda:0")
             p.add_argument("--model-name", default="Qwen/Qwen2.5-1.5B-Instruct")
@@ -43,6 +49,12 @@ def main():
         block_size=args.block_size,
         kv_backend=args.kv_backend,
         decode_kv=args.decode_kv,
+        fused_norm=args.fused_norm,
+        fused_qkv=args.fused_qkv,
+        fused_mlp=args.fused_mlp,
+        cuda_graphs=args.cuda_graphs,
+        graph_max_shapes=args.graph_max_shapes,
+        instrument=not args.no_instrument,
     )
     if args.command == "serve":
         import uvicorn

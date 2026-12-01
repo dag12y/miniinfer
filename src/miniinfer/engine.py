@@ -1,13 +1,31 @@
 """Single-replica greedy generation, bounded admission and continuous batching."""
 
+import math
+import time
 from collections import Counter, deque
 from dataclasses import dataclass, fields
 from pathlib import Path
 
 import torch
 
-from .model import QwenModel
+from .model import ModelOptions, QwenModel
 from .prefix import PrefixCache
+
+_PERCENTILES = (50, 95, 99)
+
+
+def _summarize(samples) -> dict:
+    """Median and tail of a bounded latency sample in milliseconds."""
+    if not samples:
+        return {"count": 0}
+    ordered = sorted(samples)
+    out = {"count": len(ordered)}
+    for percentile in _PERCENTILES:
+        index = (len(ordered) - 1) * percentile / 100
+        lower, upper = math.floor(index), math.ceil(index)
+        value = ordered[lower] + (ordered[upper] - ordered[lower]) * (index - lower)
+        out[f"p{percentile}"] = round(value, 3)
+    return out
 
 
 @dataclass(frozen=True)
@@ -22,6 +40,21 @@ class EngineConfig:
     kv_backend: str = "contiguous"
     decode_kv: str = "gather"
 
+    fused_norm: bool = False
+    fused_qkv: bool = False
+    fused_mlp: bool = False
+
+    cuda_graphs: bool = False
+    graph_width_buckets: tuple = (
+        128, 256, 384, 512, 768, 1024, 1280, 1536,
+        1792, 2048, 2304, 2560, 2816, 3072, 3584, 4096,
+    )
+    graph_max_shapes: int = 16
+    graph_keep_logits: bool = False
+
+    instrument: bool = True
+    sample_window: int = 1024
+
     def __post_init__(self):
         if self.kv_backend not in ("contiguous", "paged"):
             raise ValueError("kv_backend must be contiguous or paged")
@@ -29,15 +62,32 @@ class EngineConfig:
             self.decode_kv == "view" and self.kv_backend == "paged"
         ):
             raise ValueError("Decode views require contiguous KV storage")
+        if self.cuda_graphs and self.kv_backend == "paged":
+            raise ValueError("CUDA graphs require contiguous KV storage")
         for field in fields(self):
-            if field.name in ("kv_backend", "decode_kv"):
-                continue
             value = getattr(self, field.name)
+            if isinstance(field.default, bool):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{field.name} must be a bool")
+                continue
+            if not isinstance(field.default, int):
+                continue
             minimum = 0 if field.name == "prefix_capacity" else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{field.name} must be an integer >= {minimum}")
         if self.block_size > self.max_context and self.prefix_capacity >= self.block_size:
             raise ValueError("A prefix block must fit within the context")
+        values = self.graph_width_buckets
+        if not values or any(type(value) is not int or value < 1 for value in values):
+            raise ValueError("graph_width_buckets must contain positive integers")
+        if tuple(sorted(set(values))) != tuple(values):
+            raise ValueError("graph_width_buckets must be sorted and unique")
+
+    @property
+    def model_options(self) -> ModelOptions:
+        return ModelOptions(
+            fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp
+        )
 
 
 @dataclass(frozen=True)
@@ -57,6 +107,11 @@ class _Request:
     position: int = 0  # number of valid KV positions
     output_count: int = 0
     last_token: int = -1
+    submitted: float = 0.0
+    admitted: float | None = None
+    first_token: float | None = None
+    prefill_calls: int = 0
+    decode_steps: int = 0
 
 
 class Engine:
@@ -65,8 +120,13 @@ class Engine:
     def __init__(self, model: QwenModel, config: EngineConfig):
         if config.max_context > model.config.max_position_embeddings:
             raise ValueError("Configured context exceeds the model context")
+        if model.options != config.model_options:
+            raise ValueError("Model projections do not match the engine configuration")
         self.model = model.eval()
         self.config = config
+        # Graph padding rows need one slot that no request can be assigned.
+        slots = config.max_batch_size + (1 if config.cuda_graphs else 0)
+        self.pad_slot = config.max_batch_size if config.cuda_graphs else -1
         if config.kv_backend == "paged":
             from .paged import PagedKV
 
@@ -75,10 +135,20 @@ class Engine:
             )
             self.prefix = self.cache
         else:
-            self.cache = model.allocate_cache(
-                config.max_batch_size, config.max_context, decode_kv=config.decode_kv
-            )
+            self.cache = model.allocate_cache(slots, config.max_context, decode_kv=config.decode_kv)
             self.prefix = PrefixCache(model, config.prefix_capacity, config.block_size)
+        self.graphs = None
+        if config.cuda_graphs:
+            from .graphs import DecodeGraphs
+
+            self.graphs = DecodeGraphs(
+                model,
+                self.cache,
+                self.pad_slot,
+                config.graph_width_buckets,
+                config.graph_max_shapes,
+                config.graph_keep_logits,
+            )
         self._slots = list(reversed(range(config.max_batch_size)))
         self._jobs = {}
         self._waiting = deque()
@@ -86,6 +156,22 @@ class Engine:
         self._decode = {}
         self._counts = Counter()
         self._events = []
+        self._samples = {
+            name: deque(maxlen=config.sample_window)
+            for name in (
+                "queue_wait_ms",
+                "admit_to_first_ms",
+                "ttft_ms",
+                "e2e_ms",
+                "prefill_calls",
+                "decode_steps",
+                "waiting_at_admit",
+                "free_slots_at_admit",
+            )
+        }
+        self._decode_rows = Counter()
+        self._steps = deque(maxlen=4096 if config.instrument else 0)
+        self._step_index = 0
 
     @classmethod
     def from_pretrained(cls, model_dir: str | Path, device="cuda:0", config=None):
@@ -98,11 +184,16 @@ class Engine:
         elif device.type != "cpu":
             raise ValueError("Supported devices are CUDA and CPU")
         dtype = torch.float16 if device.type == "cuda" else torch.float32
-        return cls(QwenModel.from_pretrained(model_dir, device, dtype), config)
+        model = QwenModel.from_pretrained(model_dir, device, dtype, config.model_options)
+        return cls(model, config)
 
     @property
     def has_work(self):
         return bool(self._jobs or self._events)
+
+    def _record(self, name, value):
+        if self.config.instrument:
+            self._samples[name].append(value)
 
     def submit(self, request_id, prompt_token_ids, max_new_tokens, eos_token_ids=()):
         prompt = tuple(prompt_token_ids)
@@ -122,6 +213,8 @@ class Engine:
         if len(self._jobs) >= self.config.max_queue:
             raise ValueError("Replica queue is full")
         req = _Request(request_id, prompt, max_new_tokens, eos)
+        if self.config.instrument:
+            req.submitted = time.perf_counter()
         self._jobs[request_id] = req
         self._waiting.append(req)
         self._counts["submitted"] += 1
@@ -168,6 +261,11 @@ class Engine:
             if req.position == 0:
                 cold.add(key)
             self._prefill.append(req)
+            if self.config.instrument:
+                req.admitted = time.perf_counter()
+                self._record("queue_wait_ms", (req.admitted - req.submitted) * 1000.0)
+                self._record("waiting_at_admit", len(self._waiting))
+                self._record("free_slots_at_admit", len(self._slots))
 
     def _forward(self, batch, rows, output_rows=None):
         width = max(map(len, rows))
@@ -185,7 +283,35 @@ class Engine:
         self._counts["padded_input_positions"] += len(batch) * width
         return logits
 
+    def _decode_tokens(self, decoding):
+        """Next greedy token per decoding request, preferring a captured graph."""
+        if self.graphs is not None:
+            rows = self.graphs.rows
+            tokens = [0] * rows
+            positions = [0] * rows
+            slots = [self.pad_slot] * rows
+            for req in decoding:
+                tokens[req.slot] = req.last_token
+                positions[req.slot] = req.position
+                slots[req.slot] = req.slot
+            out = self.graphs.decode(slots, positions, tokens)
+            if out is not None:
+                picked = out.tolist()
+                self.cache.graph_steps += 1
+                self._counts["model_calls"] += 1
+                self._counts["batch_rows"] += len(decoding)
+                self._counts["graph_rows"] += len(decoding)
+                return [picked[req.slot] for req in decoding]
+        logits = self._forward(decoding, [[r.last_token] for r in decoding])
+        return logits.argmax(-1).tolist()
+
     def _emit(self, req, token):
+        if req.first_token is None and self.config.instrument:
+            req.first_token = time.perf_counter()
+            self._record("ttft_ms", (req.first_token - req.submitted) * 1000.0)
+            if req.admitted is not None:
+                self._record("admit_to_first_ms", (req.first_token - req.admitted) * 1000.0)
+            self._record("prefill_calls", req.prefill_calls)
         req.output_count += 1
         req.last_token = token
         self._counts["output_tokens"] += 1
@@ -197,6 +323,9 @@ class Engine:
         if reason:
             self._release(req)
             self._counts["completed"] += 1
+            if self.config.instrument:
+                self._record("e2e_ms", (time.perf_counter() - req.submitted) * 1000.0)
+                self._record("decode_steps", req.decode_steps)
         else:
             self._decode[req.request_id] = req
         return Event(req.request_id, token, reason)
@@ -211,10 +340,12 @@ class Engine:
             return self._take_events()
         decoding = list(self._decode.values())
         if decoding:
-            logits = self._forward(decoding, [[r.last_token] for r in decoding])
-            for req, token in zip(decoding, logits.argmax(-1).tolist(), strict=True):
+            for token, req in zip(self._decode_tokens(decoding), decoding, strict=True):
                 req.position += 1
+                req.decode_steps += 1
                 self._events.append(self._emit(req, token))
+            if self.config.instrument:
+                self._decode_rows[len(decoding)] += 1
 
         self._admit()
         batch, chunks = [], []
@@ -240,6 +371,7 @@ class Engine:
             for req, chunk in zip(batch, chunks, strict=True):
                 self._prefill.popleft()
                 req.position += len(chunk)
+                req.prefill_calls += 1
                 self._counts["prefill_tokens_computed"] += len(chunk)
                 self.prefix.publish(req.prompt, req.slot, self.cache, req.position)
                 if req.position < len(req.prompt):
@@ -248,6 +380,11 @@ class Engine:
                 picked = logits.argmax(-1).tolist()
                 for i, token in zip(ready, picked, strict=True):
                     self._events.append(self._emit(batch[i], token))
+        if self.config.instrument:
+            self._steps.append(
+                (len(decoding), len(self._waiting), len(self._slots), len(batch), len(self._events))
+            )
+            self._step_index += 1
         return self._take_events()
 
     def _take_events(self):
@@ -267,6 +404,7 @@ class Engine:
             counts.update(
                 single_token_view_steps=self.cache.view_steps,
                 single_token_gather_steps=self.cache.gather_steps,
+                single_token_graph_steps=self.cache.graph_steps,
             )
         calls = self._counts["model_calls"]
         counts["batch_utilization"] = self._counts["batch_rows"] / max(
@@ -274,6 +412,14 @@ class Engine:
         )
         lookups = self._counts["prefix_hits"] + self._counts["prefix_misses"]
         counts["prefix_hit_rate"] = self._counts["prefix_hits"] / max(1, lookups)
+        if self.graphs is not None:
+            counts.update(self.graphs.metrics())
+        if self.config.instrument:
+            counts["latency_ms"] = {name: _summarize(values) for name, values in self._samples.items()}
+            counts["decode_rows_histogram"] = {str(k): v for k, v in sorted(self._decode_rows.items())}
+            # [decoding rows, waiting, free slots, prefill rows, emitted events]
+            counts["step_series"] = [list(row) for row in self._steps]
+            counts["steps_observed"] = self._step_index
         return counts
 
     def generate(self, prompts, max_new_tokens, eos_token_ids=()):
