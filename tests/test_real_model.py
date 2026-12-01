@@ -1,5 +1,6 @@
 """Opt-in CUDA parity against a local Qwen2.5-1.5B-Instruct checkpoint."""
 
+import json
 import os
 from pathlib import Path
 
@@ -24,9 +25,13 @@ def test_qwen_15b_instruct_greedy_parity():
     transformers = pytest.importorskip("transformers")
     device = torch.device("cuda")
     dtype = torch.float16
-    reference = transformers.AutoModelForCausalLM.from_pretrained(
-        path, torch_dtype=dtype, local_files_only=True, attn_implementation="sdpa"
-    ).to(device).eval()
+    reference = (
+        transformers.AutoModelForCausalLM.from_pretrained(
+            path, torch_dtype=dtype, local_files_only=True, attn_implementation="sdpa"
+        )
+        .to(device)
+        .eval()
+    )
     tokenizer = transformers.AutoTokenizer.from_pretrained(path, local_files_only=True)
     model = QwenModel.from_pretrained(path, device=device, dtype=dtype)
     prompts = [
@@ -44,7 +49,7 @@ def test_qwen_15b_instruct_greedy_parity():
     width = int(lengths.max())
     ids = torch.zeros((len(prompts), width), dtype=torch.long)
     for row, tokens in enumerate(tokenized):
-        ids[row, :len(tokens)] = torch.tensor(tokens)
+        ids[row, : len(tokens)] = torch.tensor(tokens)
     slots = torch.tensor([2, 0])
     new_tokens = 8
     cache = model.allocate_cache(3, width + new_tokens)
@@ -52,6 +57,7 @@ def test_qwen_15b_instruct_greedy_parity():
 
     reference_logits = []
     reference_caches = []
+    comparisons = []
     with torch.inference_mode():
         for tokens in tokenized:
             output = reference(torch.tensor([tokens], device=device), use_cache=True)
@@ -59,8 +65,22 @@ def test_qwen_15b_instruct_greedy_parity():
             reference_caches.append(output.past_key_values)
         for step in range(new_tokens):
             expected = torch.stack(reference_logits)
-            torch.testing.assert_close(logits, expected, atol=0.08, rtol=0.02)
             tokens = logits.argmax(dim=-1)
+            comparisons.append(
+                {
+                    "step": step,
+                    "matched": int((tokens == expected.argmax(-1)).sum()),
+                    "total": len(prompts),
+                    "max_abs_logit_error": (logits.float() - expected.float()).abs().max().item(),
+                }
+            )
+            if report_path := os.environ.get("MINIINFER_PARITY_REPORT"):
+                matched = sum(row["matched"] for row in comparisons)
+                total = sum(row["total"] for row in comparisons)
+                Path(report_path).write_text(
+                    json.dumps({"steps": comparisons, "agreement": matched / total})
+                )
+            torch.testing.assert_close(logits, expected, atol=0.08, rtol=0.02)
             assert tokens.tolist() == expected.argmax(dim=-1).tolist()
             if step == new_tokens - 1:
                 break
