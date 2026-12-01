@@ -108,6 +108,7 @@ class DecodeGraphs:
         self.replays = 0
         self.fallbacks = 0
         self.failed = None
+        self.last_logits = None
         self._graphs: OrderedDict[int, _Shape] = OrderedDict()
         self._pool = torch.cuda.graph_pool_handle() if backend == "cuda" else None
 
@@ -157,6 +158,7 @@ class DecodeGraphs:
         entry.upload("positions", positions)
         entry.replay()
         self.replays += 1
+        self.last_logits = entry.logits
         return entry.out
 
     def _capture(self, width: int):
