@@ -1,0 +1,93 @@
+from dataclasses import replace
+
+import pytest
+import torch
+
+from miniinfer.engine import Engine, EngineConfig
+from miniinfer.model import ModelConfig, QwenModel
+
+
+@pytest.fixture
+def model():
+    torch.manual_seed(439)
+    return QwenModel(ModelConfig(41, 16, 32, 2, 4, 2, 64)).eval()
+
+
+@pytest.fixture
+def cfg():
+    return EngineConfig(max_batch_size=3, max_context=32, prefill_budget=8, block_size=2, prefix_capacity=12)
+
+
+def test_batch_prefix_sharing_and_slot_reuse(model, cfg):
+    prompts = [[1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 8], [10, 11], [2]]
+    ref = Engine(model, replace(cfg, max_batch_size=1, prefix_capacity=0))
+    expected = [ref.generate([p], 4)[0] for p in prompts]
+    engine = Engine(model, cfg)
+    assert engine.generate(prompts, 4) == expected
+    assert engine.metrics()["prefix_tokens_reused"] == 6
+    assert engine.metrics()["free_slots"] == 3
+    assert engine.generate(prompts[::-1], 4) == expected[::-1]
+
+
+def test_chunked_prefill_cancellation_and_eos(model, cfg):
+    engine = Engine(model, replace(cfg, max_batch_size=2, prefill_budget=2))
+    engine.submit("a", [1, 2, 3, 4, 5], 3)
+    engine.submit("b", [6, 7, 8], 3)
+    engine.submit("c", [9], 2)
+    assert engine.step() == []
+    assert engine.cancel("c") and engine.cancel("a")
+    assert not engine.cancel("missing")
+    events = []
+    while engine.has_work:
+        events.extend(engine.step())
+    assert [e.request_id for e in events] == ["b"] * 3
+    first = events[0].token_id
+    engine.submit("b", [6, 7, 8], 3, [first])
+    while engine.has_work:
+        last = engine.step()
+    assert len(last) == 1 and last[0].finish_reason == "stop"
+    assert engine.metrics()["free_slots"] == 2
+
+
+def test_dynamic_insertion_and_eviction(model, cfg):
+    cfg = replace(cfg, prefix_capacity=4)
+    engine = Engine(model, cfg)
+    reference = Engine(model, replace(cfg, prefix_capacity=0))
+    expected = reference.generate([[1, 2, 3, 4, 5, 6]], 5)[0]
+    engine.submit("long", [1, 2, 3, 4, 5, 6], 5)
+    tokens = [engine.step()[0].token_id]
+    engine.submit("new", [9, 8, 7, 6, 5, 4], 1)
+    next_events = engine.step()
+    assert [e.request_id for e in next_events] == ["long", "new"]
+    tokens.append(next_events[0].token_id)
+    while engine.has_work:
+        tokens.extend(e.token_id for e in engine.step())
+    assert tokens == expected
+    assert engine.metrics()["prefix_evictions"] >= 1
+    assert engine.metrics()["prefix_blocks"] <= 2
+
+
+def test_admission_bounds_and_batch_rollback(model, cfg):
+    engine = Engine(model, replace(cfg, max_queue=2))
+    with pytest.raises(ValueError):
+        engine.generate([[1], [9] * 32], 1)
+    assert not engine.has_work
+    for rid in ("a", "b"):
+        engine.submit(rid, [1] * 30, 2)
+    with pytest.raises(ValueError):
+        engine.submit("c", [3], 1)
+    with pytest.raises(ValueError):
+        engine.submit("a", [3], 1)
+    assert engine.cancel("a")
+    with pytest.raises(ValueError):
+        engine.submit("c", [model.config.vocab_size], 1)
+    while engine.has_work:
+        engine.step()
+    assert engine.metrics()["free_slots"] == 3
+
+
+@pytest.mark.parametrize("setting", [{"max_context": 0}, {"max_batch_size": -1},
+                                     {"prefix_capacity": -2}, {"prefill_budget": True}])
+def test_invalid_config(setting):
+    with pytest.raises(ValueError):
+        EngineConfig(**setting)
