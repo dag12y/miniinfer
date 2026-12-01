@@ -1,11 +1,20 @@
-# Build status
+# Resume MiniInfer
 
-Foundation checkpoint on an initially empty main branch. Python 3.12 venv created. The original harness streams chat completions and reads final usage. No previous verified commit. Model, scheduler, serving and GPU validation are pending. Next task is integrating the batch scheduler with tiny-model parity tests. Run `git log -1 --oneline` and `.venv/bin/python -m pytest -q` to inspect a checkout.
+The last verified implementation checkpoint is `bd6f125` on `main`. Qwen execution, continuous batching, both KV backends, prefix caching, replica serving and benchmarking are integrated. Local checks passed 40 tests with 6 CUDA/checkpoint skips. The extracted private bundle passed its 34 CPU tests. GPU validation and competition performance remain pending. There are no known failing fixture tests. Eager KV gathering, CPU scheduling and streamed detokenization still need profiling.
 
-Model checkpoint follows foundation b9322b0. Tiny Qwen checkpoint logits and cached greedy steps matched Transformers 5.24.1 on CPU. Focused model suite passed 7 with 4 skips. GPU validation pending. The next task is scheduler and prefix integration.
+```bash
+cd ~/Projects/MiniInfer
+git status -sb
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check .
+.venv/bin/miniinfer hardware
+python scripts/kaggle_bundle.py --owner dagmyibabe --mode competition
+```
 
-Last verified commit f096f49 (independent Qwen). Eight scheduler tests passed on CPU. Dense slots, immutable block-trie snapshots, cold-wave sharing, decode/prefill interleaving, greedy EOS, bounded queue and cancellation are integrated. Next task is a real spawned-replica API test and Kaggle packaging. No GPU results yet.
+Current milestone is target-hardware validation. Wait for the separate M3 experiment to finish. Then launch MiniInfer's dedicated private notebook once.
 
-Last verified commit 2e13a69. Focused model, scheduler and paged-cache suite passed 23 tests with 4 gated skips. Optional paged KV now shares full pages under refcounts and gathers each layer into SDPA. Next task is target-hardware validation of the default contiguous path and recording the private run.
+```bash
+kaggle kernels push -p artifacts/kaggle --accelerator NvidiaTeslaT4 --timeout 3600
+```
 
-Last verified commit a1ad6b5. Four serving tests passed with real spawned CPU workers, crash handling, SSE and disconnect cancellation. Kaggle authentication succeeded. Full-model correctness, latency and development score await a dedicated private run.
+Retrieve output using `kaggle kernels output dagmyibabe/miniinfer-t4-validation -p artifacts/kaggle-result`. Check notebook status and logs, then `status.json`, `agreement.json`, both fresh-run reports, both dev reports and `operators.txt`. The completion audit and model parity gate run inside the notebook. Next implementation task is the first decode optimization justified by that trace. Source and packaging details are in [benchmarking.md](benchmarking.md).
