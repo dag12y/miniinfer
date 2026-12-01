@@ -23,6 +23,7 @@ def main():
     p.add_argument("--fused-norm", action="store_true")
     p.add_argument("--fused-qkv", action="store_true")
     p.add_argument("--fused-mlp", action="store_true")
+    p.add_argument("--prefill-chunk-size", type=int)
     p.add_argument("--trace", action="store_true", help="Record a separate decode operator trace")
     args = p.parse_args()
     if min(args.batches) < 1 or args.prompt_length < 1 or args.tokens < 2:
@@ -35,6 +36,7 @@ def main():
         decode_kv=args.decode_kv,
         max_context=args.prompt_length + args.tokens,
         prefill_budget=max(args.batches) * args.prompt_length,
+        prefill_chunk_size=args.prefill_chunk_size,
         cuda_graphs=args.cuda_graphs,
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
@@ -55,11 +57,13 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         start = time.perf_counter()
-        out = engine.step()
+        seen = set()
+        while len(seen) < batch and engine.has_work:
+            seen.update(event.request_id for event in engine.step())
         torch.cuda.synchronize()
         prefill = time.perf_counter() - start
-        if len(out) != batch:
-            raise RuntimeError("Expected one prefill step")
+        if len(seen) != batch or not engine.has_work:
+            raise RuntimeError("Expected remaining work after prefill")
         decode_steps = []
         while engine.has_work:
             begin = time.perf_counter()
@@ -67,6 +71,7 @@ def main():
             torch.cuda.synchronize()
             decode_steps.append(time.perf_counter() - begin)
         metrics = engine.metrics()
+        report["scheduler_and_kv"] = metrics
         report["runs"].append(dict(
             batch_size=batch,
             prefill_s=prefill,
@@ -86,8 +91,10 @@ def main():
     if args.trace:
         batch = max(args.batches)
         for i in range(batch):
-            engine.submit(str(i), [i % engine.model.config.vocab_size] * args.prompt_length, 3)
-        engine.step()
+            engine.submit(str(i), [i % engine.model.config.vocab_size] * args.prompt_length, args.tokens)
+        seen = set()
+        while len(seen) < batch and engine.has_work:
+            seen.update(event.request_id for event in engine.step())
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                 torch.profiler.ProfilerActivity.CUDA],
                                     record_shapes=True) as profile:

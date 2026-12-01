@@ -64,6 +64,7 @@ def trace_stats(path):
         times[name] = times.get(name, 0.0) + event["dur"]
     return {
         "device_kernel_events": len(kernels),
+        "cudaGraphLaunch_calls": sum(e.get("name") == "cudaGraphLaunch" for e in events),
         "cudaLaunchKernel_calls": sum(e.get("name") == "cudaLaunchKernel" for e in events),
         "total_kernel_ms": sum(e["dur"] for e in kernels) / 1000,
         "kernel_ms_by_cpu_op": {k: v / 1000 for k, v in times.items()},

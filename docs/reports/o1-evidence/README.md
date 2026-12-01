@@ -33,9 +33,13 @@ from 68.143 ms to 44.334 ms, device kernel events from 2,794 to 2,570 and
 Gather and view agreed on all 128 teacher-forced positions. HF agreed on 127 of
 128. The single disagreement is an exact fp16 logit tie: at step 13, row 2 of the
 1,055-token prompt, the HF top-two margin is 0.0. Maximum absolute logit error
-against HF was 0.03 to 0.15. The 31-of-50 dev disagreement with HF is therefore a
-greedy butterfly effect from fp16 reduction order and left-padded batching, not a
-template, EOS or cache defect.
+against HF was 0.03 to 0.15. The archives also show 31 of 50 fresh dev predictions differing from the
+batched HF reference, three warm predictions differing between gather and view,
+and different generated token totals. The exact tie confirms one numerical
+disagreement on the teacher-forced fixture. It does not explain the dev
+differences. Batch shape, left padding, FP16 reduction, and greedy divergence
+remain hypotheses. The final suite audits prompt IDs, EOS and output caps, tests
+prefix reuse and KV writes, and adds a serial HF dev reference.
 
 ## Why the next milestone is launch-bound, not arithmetic-bound
 

@@ -47,3 +47,15 @@ The server listens on loopback. It accepts greedy text chat at `/v1/chat/complet
 The public Python entry points are `Engine.from_pretrained`, `Engine.generate` for token IDs, `Engine.submit/step/cancel` for scheduling, and `miniinfer.generate_text` for a one-shot templated prompt. A reusable engine is single-owner. The server assigns each engine to one worker process.
 
 See the [Kaggle reproduction guide](docs/benchmarking.md), [architecture](docs/architecture.md), [current status](docs/STATUS.md), and [development report](docs/reports/development.md). Original code is licensed under [Apache 2.0](LICENSE).
+
+### Consolidated v0.1.0 GPU validation
+
+Run the [single-T4 Colab suite](docs/final-colab.md) for GPU correctness gates,
+workload screening, full competition-harness timings, and profiling. See
+[status](docs/STATUS.md) for verification and release limits.
+
+The suite uses `--decode-kv view` as the O1 eager control. The independent
+opt-in flags are `--fused-qkv`, `--fused-mlp`, `--fused-norm`,
+`--prefill-chunk-size 256`, and `--cuda-graphs`. Graphs require contiguous
+KV and retain at most `--graph-max-shapes` captured widths per replica
+(six by default). The prefill cap works within `--prefill-budget`.
