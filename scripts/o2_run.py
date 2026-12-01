@@ -253,7 +253,6 @@ def experiment(base):
     results = {}
     for name, flags in ARMS:
         kr.OUT = OUT / name
-        kr.OUT.mkdir(exist_ok=True)
         results[name] = trial(bench, kr, paths, path, name, flags, workload, dev, env)
         write(OUT / "arms.json", results)
     write(OUT / "arm-deltas.json", compare(results))
