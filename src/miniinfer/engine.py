@@ -49,9 +49,10 @@ class EngineConfig:
         128, 256, 384, 512, 768, 1024, 1280, 1536,
         1792, 2048, 2304, 2560, 2816, 3072, 3584, 4096,
     )
-    graph_max_shapes: int = 16
+    graph_max_shapes: int = 6
     graph_keep_logits: bool = False
 
+    prefill_chunk_size: int | None = None
     instrument: bool = True
     sample_window: int = 1024
 
@@ -77,6 +78,10 @@ class EngineConfig:
                 raise ValueError(f"{field.name} must be an integer >= {minimum}")
         if self.block_size > self.max_context and self.prefix_capacity >= self.block_size:
             raise ValueError("A prefix block must fit within the context")
+        if self.prefill_chunk_size is not None and (
+            type(self.prefill_chunk_size) is not int or self.prefill_chunk_size < 1
+        ):
+            raise ValueError("prefill_chunk_size must be a positive integer")
         values = self.graph_width_buckets
         if not values or any(type(value) is not int or value < 1 for value in values):
             raise ValueError("graph_width_buckets must contain positive integers")
@@ -355,6 +360,8 @@ class Engine:
             available = self.config.prefill_budget // (1 + len(batch))
             if width > available:
                 break
+            if self.config.prefill_chunk_size is not None:
+                available = min(available, self.config.prefill_chunk_size)
             chunk = req.prompt[req.position : req.position + available]
             if not chunk:
                 break
@@ -362,6 +369,8 @@ class Engine:
             chunks.append(chunk)
             width = max(width, len(chunk))
         if batch:
+            self._counts["prefill_padded_tokens"] += len(batch) * width
+            self._counts["prefill_batches"] += 1
             ready = [
                 i
                 for i, (req, chunk) in enumerate(zip(batch, chunks, strict=True))

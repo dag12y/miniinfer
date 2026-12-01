@@ -26,7 +26,8 @@ def main():
         p.add_argument("--fused-qkv", action="store_true", help="Pack query, key and value projections")
         p.add_argument("--fused-mlp", action="store_true", help="Pack the gate and up projections")
         p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
-        p.add_argument("--graph-max-shapes", type=int, default=16)
+        p.add_argument("--graph-max-shapes", type=int, default=EngineConfig.graph_max_shapes)
+        p.add_argument("--prefill-chunk-size", type=int)
         p.add_argument("--no-instrument", action="store_true", help="Skip per-request latency samples")
         if name == "serve":
             p.add_argument("--devices", default="cuda:0")
@@ -46,6 +47,7 @@ def main():
         max_context=args.max_context,
         prefix_capacity=args.prefix_capacity,
         prefill_budget=args.prefill_budget,
+        prefill_chunk_size=args.prefill_chunk_size,
         block_size=args.block_size,
         kv_backend=args.kv_backend,
         decode_kv=args.decode_kv,

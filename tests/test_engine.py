@@ -159,3 +159,20 @@ def test_decode_event_survives_a_subsequent_prefill_failure(model, cfg, monkeypa
     assert last.request_id == "finishing" and last.finish_reason == "length"
     assert engine.step()[0].request_id == "arriving"
     assert not engine.has_work
+
+
+def test_prefill_chunk_cap_admits_multiple_long_prompts(model, cfg):
+    prompts = [list(range(1, 21)), list(range(20, 40))]
+    baseline = Engine(model, replace(cfg, prefix_capacity=0, prefill_budget=16))
+    expected = baseline.generate(prompts, 3)
+    engine = Engine(model, replace(cfg, prefix_capacity=0, prefill_budget=16, prefill_chunk_size=4))
+    for index, prompt in enumerate(prompts):
+        engine.submit(str(index), prompt, 3)
+    assert engine.step() == []
+    assert engine.metrics()["prefill_tokens_computed"] == 8
+    assert engine.metrics()["step_series"][-1][3] == 2
+    actual = [[], []]
+    while engine.has_work:
+        for event in engine.step():
+            actual[int(event.request_id)].append(event.token_id)
+    assert actual == expected

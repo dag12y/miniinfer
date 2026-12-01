@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import multiprocessing as mp
+import os
 import signal
+from collections import deque
 from dataclasses import dataclass, field
 from queue import Empty
 from typing import TYPE_CHECKING, Any
@@ -68,6 +72,10 @@ class _Decoding:
 
 
 
+def _token_digest(ids):
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
 def _work(model_dir, device, config, incoming, outgoing):
     # The parent coordinates shutdown. A terminal Ctrl-C also reaches all of
     # its children when the server shares the terminal's process group.
@@ -83,6 +91,8 @@ def _work(model_dir, device, config, incoming, outgoing):
         eos_ids = stop_ids(model_dir, tokenizer)
         engine = Engine.from_pretrained(model_dir, device, config)
         active: dict[str, _Decoding] = {}
+        audit = deque(maxlen=1024) if os.environ.get("MINIINFER_TOKEN_AUDIT") == "1" else None
+        audit_inputs = {}
         outgoing.send(("ready", None, None))
         while True:
             for index in range(64):
@@ -98,6 +108,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                 if command == "cancel":
                     if active.pop(request_id, None) is not None:
                         engine.cancel(request_id)
+                    audit_inputs.pop(request_id, None)
                     outgoing.send(("cancelled", request_id, None))
                 elif command == "metrics":
                     metrics = dict(engine.metrics())
@@ -106,6 +117,8 @@ def _work(model_dir, device, config, incoming, outgoing):
                             peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                             peak_reserved_bytes=torch.cuda.max_memory_reserved(device),
                         )
+                    if audit is not None:
+                        metrics["token_audit"] = list(audit)
                     outgoing.send(("metrics", request_id, metrics))
                 elif command == "generate":
                     if len(active) >= config.max_queue:
@@ -122,6 +135,8 @@ def _work(model_dir, device, config, incoming, outgoing):
                         outgoing.send(("rejected", request_id, str(exc)))
                         continue
                     active[request_id] = _Decoding()
+                    if audit is not None:
+                        audit_inputs[request_id] = (_token_digest(tokens), payload.max_new_tokens)
                     outgoing.send(("accepted", request_id, len(tokens)))
 
             if not engine.has_work:
@@ -133,6 +148,12 @@ def _work(model_dir, device, config, incoming, outgoing):
                 if chunk.text or chunk.finish_reason is not None:
                     events.append((event.request_id, chunk))
                 if chunk.finish_reason is not None:
+                    if audit is not None:
+                        ids = decoding.token_ids
+                        if event.token_id in eos_ids:
+                            ids = [*ids, event.token_id]
+                        prompt_hash, limit = audit_inputs.pop(event.request_id)
+                        audit.append([prompt_hash, limit, _token_digest(ids)])
                     del active[event.request_id]
             if events:
                 outgoing.send(("events", None, events))

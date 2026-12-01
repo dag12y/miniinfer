@@ -134,8 +134,8 @@ def test_graph_decode_matches_the_eager_forward(active, width, decode_kv):
     assert graphs.captures == 1
     torch.testing.assert_close(graphed.keys[:, :active], eager.keys[:, :active], atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(graphed.values[:, :active], eager.values[:, :active], atol=1e-6, rtol=1e-5)
-    # Padding rows write to the reserved scratch slot only, at position zero.
-    assert torch.count_nonzero(graphed.keys[:, rows - 1, :, 1:]) == 0
+    # Each padding row has its own write address in the scratch slot.
+    assert torch.count_nonzero(graphed.keys[:, rows - 1, :, :active]) == 0
     assert torch.count_nonzero(eager.keys[:, rows - 1]) == 0
 
 
@@ -158,7 +158,7 @@ def test_graph_padding_never_touches_a_live_slot():
     graphs.decode([0, 3, 3, 3], [3, 0, 0, 0], [19, 0, 0, 0])
     assert not torch.equal(cache.keys[:, 0, :, 3], live[:, 0, :, 3])
     assert torch.equal(cache.keys[:, 1:3], live[:, 1:3])
-    assert torch.count_nonzero(cache.keys[:, 3, :, 1:]) == 0
+    assert torch.count_nonzero(cache.keys[:, 3, :, 1:]) > 0
     assert graphs.fallbacks == 0
 
 
@@ -187,9 +187,12 @@ def test_graph_cache_is_bounded_and_reports_metrics():
     graphs = DecodeGraphs(
         model, cache, pad_slot=1, backend="eager", width_buckets=(8, 16, 32), max_graphs=2
     )
-    for width in (8, 16, 32):
+    for width in (8, 16):
         assert graphs.decode([0, 1], [width - 1, 0], [3, 0]) is not None
-    assert graphs.captures == 3 and graphs.evictions == 1
+    assert graphs.decode([0, 1], [31, 0], [3, 0]) is None
+    assert graphs.decode([0, 1], [7, 0], [3, 0]) is not None
+    assert graphs.captures == 2
+    assert graphs.fallbacks == 1
     metrics = graphs.metrics()
     assert metrics["graph_cached_widths"] == 2
     assert metrics["graph_replay_steps"] == 3

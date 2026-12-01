@@ -11,17 +11,14 @@ position window one gather is about three times the traffic of the direct
 slice.
 
 A graph therefore keeps the whole slot axis as its batch: row ``i`` always
-reads and writes cache slot ``i``. Inactive rows point their write at one
-reserved scratch slot and their mask admits a single column, so they cost
-almost nothing and cannot corrupt a live request. That is how a single graph
+reads and writes cache slot ``i``. Inactive rows write to distinct positions in one reserved scratch slot.
+Their outputs are discarded and they cannot corrupt a live request. That is how a single graph
 serves any number of active requests, from one to the configured batch size,
 without one capture per batch size.
 
 Bucketing the attended prefix length is still needed because the attention
 width appears in tensor shapes. Widths are captured lazily and capped.
 """
-
-from collections import OrderedDict
 
 import torch
 
@@ -33,10 +30,12 @@ DEFAULT_WIDTH_BUCKETS = (
 
 def width_bucket(width: int, buckets, limit: int) -> int | None:
     """Smallest configured prefix width covering ``width``, capped by ``limit``."""
+    if width > limit:
+        return None
     for bucket in buckets:
         if width <= bucket:
             return min(bucket, limit)
-    return limit if width <= limit else None
+    return limit
 
 
 class _Shape:
@@ -96,7 +95,7 @@ class DecodeGraphs:
         self.max_graphs = max(1, max_graphs)
         self.keep_logits = keep_logits
         if backend is None:
-            backend = "cuda" if torch.cuda.is_available() else "eager"
+            backend = "cuda" if model.device.type == "cuda" else "eager"
         if backend not in ("cuda", "eager"):
             raise ValueError("Decode graph backend must be cuda or eager")
         if backend == "cuda" and model.device.type != "cuda":
@@ -104,13 +103,11 @@ class DecodeGraphs:
         self.backend = backend
         self.captures = 0
         self.capture_s = 0.0
-        self.evictions = 0
         self.replays = 0
         self.fallbacks = 0
         self.failed = None
         self.last_logits = None
-        self._graphs: OrderedDict[int, _Shape] = OrderedDict()
-        self._pool = torch.cuda.graph_pool_handle() if backend == "cuda" else None
+        self._graphs: dict[int, _Shape] = {}
 
     @property
     def enabled(self) -> bool:
@@ -125,7 +122,7 @@ class DecodeGraphs:
         )
 
     def plan(self, width: int) -> int | None:
-        return width_bucket(width, self.width_buckets, self.limit)
+        return width_bucket(max(width, self.rows), self.width_buckets, self.limit)
 
     def decode(self, slots, positions, tokens):
         """Replay one decode step, returning one next token per cache slot.
@@ -141,18 +138,25 @@ class DecodeGraphs:
         if not self.enabled:
             self.fallbacks += 1
             return None
+        positions = [i if slot == self.pad_slot else pos
+                     for i, (slot, pos) in enumerate(zip(slots, positions, strict=True))]
         width = self.plan(max(positions) + 1)
         if width is None:
             self.fallbacks += 1
             return None
         entry = self._graphs.get(width)
         if entry is None:
-            entry = self._capture(width)
+            if len(self._graphs) >= self.max_graphs:
+                self.fallbacks += 1
+                return None
+            try:
+                entry = self._capture(width)
+            except torch.cuda.OutOfMemoryError as exc:
+                self.failed = f"{type(exc).__name__}: {exc}"
+                entry = None
             if entry is None:
                 self.fallbacks += 1
                 return None
-        else:
-            self._graphs.move_to_end(width)
         entry.upload("tokens", tokens)
         entry.upload("slots", slots)
         entry.upload("positions", positions)
@@ -168,7 +172,7 @@ class DecodeGraphs:
         )
         # Warmup and capture must not write to a live request's cache.
         entry.slots.fill_(self.pad_slot)
-        entry.positions.zero_()
+        entry.positions.copy_(torch.arange(self.rows, device=self.model.device))
         entry.tokens.zero_()
 
         cache = self.cache
@@ -189,8 +193,9 @@ class DecodeGraphs:
                 check=False,
             )
 
-        entry.body = body
-        if self.backend == "cuda":
+        if self.backend == "eager":
+            entry.body = body
+        else:
             try:
                 torch.cuda.synchronize()
                 side = torch.cuda.Stream()
@@ -204,7 +209,7 @@ class DecodeGraphs:
                 finished = torch.cuda.Event(enable_timing=True)
                 graph = torch.cuda.CUDAGraph()
                 started.record()
-                with torch.cuda.graph(graph, pool=self._pool):
+                with torch.cuda.graph(graph):
                     body()
                 finished.record()
                 finished.synchronize()
@@ -213,9 +218,6 @@ class DecodeGraphs:
             except Exception as exc:  # pragma: no cover - depends on the CUDA runtime
                 self.failed = f"{type(exc).__name__}: {exc}"
                 return None
-        if len(self._graphs) >= self.max_graphs:
-            self._graphs.popitem(last=False)
-            self.evictions += 1
         self._graphs[width] = entry
         self.captures += 1
         return entry
@@ -231,6 +233,7 @@ class DecodeGraphs:
             "graph_replay_steps": self.replays,
             "graph_fallback_steps": self.fallbacks,
             "graph_cached_widths": len(self._graphs),
-            "graph_evictions": self.evictions,
+            "graph_evictions": 0,
+            "graph_hit_rate": self.replays / max(1, self.replays + self.fallbacks),
             "graph_widths": list(self._graphs),
         }
