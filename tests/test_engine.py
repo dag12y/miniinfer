@@ -136,3 +136,25 @@ def test_gpu_scheduler_and_prefix_match_single_request(model, backend):
     engine = Engine(model, replace(cfg, kv_backend=backend))
     assert engine.generate(prompts, 3) == expected
     assert engine.metrics()["prefix_tokens_reused"] >= 4
+
+
+def test_decode_event_survives_a_subsequent_prefill_failure(model, cfg, monkeypatch):
+    engine = Engine(model, cfg)
+    engine.submit("finishing", [11], 2)
+    assert engine.step()[0].finish_reason is None
+    engine.submit("arriving", [15, 2], 1)
+    forward = engine._forward
+
+    def fail_on_prefill(batch, rows, output_rows=None):
+        if output_rows is not None:
+            raise RuntimeError("injected prefill failure")
+        return forward(batch, rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_forward", fail_on_prefill)
+        with pytest.raises(RuntimeError, match="injected"):
+            engine.step()
+    (last,) = engine.step()
+    assert last.request_id == "finishing" and last.finish_reason == "length"
+    assert engine.step()[0].request_id == "arriving"
+    assert not engine.has_work

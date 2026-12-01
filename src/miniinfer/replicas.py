@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import multiprocessing as mp
 import signal
 from dataclasses import dataclass, field
-from pathlib import Path
 from queue import Empty
 from typing import TYPE_CHECKING, Any
 
@@ -69,16 +67,6 @@ class _Decoding:
         return GenerationEvent(delta, self.completion_tokens, finish_reason)
 
 
-def _read_eos_ids(model_dir: str, tokenizer) -> tuple[int, ...]:
-    for file in ("generation_config.json", "config.json"):
-        path = Path(model_dir) / file
-        if path.is_file():
-            eos = json.loads(path.read_text(encoding="utf-8")).get("eos_token_id")
-            if eos is not None:
-                return (eos,) if isinstance(eos, int) else tuple(eos)
-    eos = tokenizer.eos_token_id
-    return () if eos is None else (eos,)
-
 
 def _work(model_dir, device, config, incoming, outgoing):
     # The parent coordinates shutdown. A terminal Ctrl-C also reaches all of
@@ -86,13 +74,13 @@ def _work(model_dir, device, config, incoming, outgoing):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         import torch
-        from transformers import AutoTokenizer
 
+        from miniinfer.chat import load_tokenizer, prompt_ids, stop_ids
         from miniinfer.engine import Engine
 
         torch_device = torch.device(device)
-        tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        eos_ids = _read_eos_ids(model_dir, tokenizer)
+        tokenizer = load_tokenizer(model_dir)
+        eos_ids = stop_ids(model_dir, tokenizer)
         engine = Engine.from_pretrained(model_dir, device, config)
         active: dict[str, _Decoding] = {}
         outgoing.send(("ready", None, None))
@@ -124,23 +112,17 @@ def _work(model_dir, device, config, incoming, outgoing):
                         outgoing.send(("busy", request_id, "Replica queue is full"))
                         continue
                     try:
-                        prompt = tokenizer.apply_chat_template(
-                            payload.messages,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                        )
-                        # Match baseline_server.py's render-then-tokenize path.
-                        prompt_ids = tokenizer(prompt)["input_ids"]
+                        tokens = prompt_ids(tokenizer, payload.messages)
                     except Exception as exc:
                         outgoing.send(("rejected", request_id, f"Could not render chat: {exc}"))
                         continue
                     try:
-                        engine.submit(request_id, prompt_ids, payload.max_new_tokens, eos_ids)
+                        engine.submit(request_id, tokens, payload.max_new_tokens, eos_ids)
                     except ValueError as exc:
                         outgoing.send(("rejected", request_id, str(exc)))
                         continue
                     active[request_id] = _Decoding()
-                    outgoing.send(("accepted", request_id, len(prompt_ids)))
+                    outgoing.send(("accepted", request_id, len(tokens)))
 
             if not engine.has_work:
                 continue
@@ -187,7 +169,26 @@ class _Replica:
 class ReplicaPool:
     def __init__(self, model_dir: str, devices, config: EngineConfig):
         self.model_dir = model_dir
-        self.devices = tuple(devices)
+        import torch
+
+        normalized = []
+        cuda_indices = set()
+        for value in devices:
+            try:
+                device = torch.device(value)
+            except (TypeError, RuntimeError) as exc:
+                raise ValueError(f"Invalid replica device {value!r}") from exc
+            if device.type == "cuda":
+                index = device.index or 0
+                if index in cuda_indices:
+                    raise ValueError(f"Duplicate replica device cuda:{index}")
+                cuda_indices.add(index)
+                normalized.append(f"cuda:{index}")
+            elif device.type == "cpu":
+                normalized.append("cpu")
+            else:
+                raise ValueError(f"Unsupported replica device {value!r}")
+        self.devices = tuple(normalized)
         if not self.devices:
             raise ValueError("At least one replica device is required")
         self.config = config

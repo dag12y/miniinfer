@@ -8,6 +8,6 @@ def __getattr__(name):
         from .engine import Engine, EngineConfig
         return {"Engine": Engine, "EngineConfig": EngineConfig}[name]
     if name == "generate_text":
-        from .cli import generate_text
+        from .chat import generate_text
         return generate_text
     raise AttributeError(name)

@@ -237,3 +237,20 @@ def test_disconnected_stream_cancels_worker_job(monkeypatch, engine_config, tmp_
             assert metrics["outstanding"] == metrics["pending"] == 0
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+
+
+def test_device_configuration_rejects_duplicate_cuda_and_unknown_devices(engine_config):
+    with pytest.raises(ValueError, match="Duplicate replica"):
+        ReplicaPool("/fixture", ["cuda", "cuda:0"], engine_config)
+    with pytest.raises(ValueError, match="Unsupported"):
+        ReplicaPool("/fixture", ["meta"], engine_config)
+    assert ReplicaPool("/fixture", ["cuda", "cuda:1"], engine_config).devices == ("cuda:0", "cuda:1")
+
+
+def test_public_text_generation_uses_checkpoint_stop_ids(tiny_chat_model, engine_config):
+    from miniinfer import generate_text
+
+    path, save_model = tiny_chat_model
+    assert generate_text(path, "hello", 3, "cpu", engine_config) == "aaa"
+    save_model(5)
+    assert generate_text(path, "hello", 3, "cpu", engine_config) == ""

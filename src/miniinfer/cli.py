@@ -1,8 +1,10 @@
 """MiniInfer command line."""
+
 import argparse
 import json
 
-from .engine import Engine, EngineConfig
+from .chat import generate_text
+from .engine import EngineConfig
 from .hardware import hardware_info
 
 
@@ -32,30 +34,25 @@ def main():
     if args.command == "hardware":
         print(json.dumps(hardware_info(), indent=2))
         return
-    cfg = EngineConfig(max_batch_size=args.batch_size, max_context=args.max_context,
-                       prefix_capacity=args.prefix_capacity, prefill_budget=args.prefill_budget,
-                       block_size=args.block_size, kv_backend=args.kv_backend)
+    cfg = EngineConfig(
+        max_batch_size=args.batch_size,
+        max_context=args.max_context,
+        prefix_capacity=args.prefix_capacity,
+        prefill_budget=args.prefill_budget,
+        block_size=args.block_size,
+        kv_backend=args.kv_backend,
+    )
     if args.command == "serve":
         import uvicorn
 
         from .serving import create_app
+
         devices = tuple(device.strip() for device in args.devices.split(","))
-        uvicorn.run(create_app(args.model_dir, devices, cfg, args.model_name), host=args.host, port=args.port)
+        uvicorn.run(
+            create_app(args.model_dir, devices, cfg, args.model_name), host=args.host, port=args.port
+        )
     else:
         print(generate_text(args.model_dir, args.prompt, args.max_tokens, args.device, cfg))
-
-
-def generate_text(model_dir, prompt, max_new_tokens=64, device="cuda:0", config=None):
-    from transformers import AutoTokenizer
-
-    from .replicas import _read_eos_ids
-
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-    rendered = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
-                                             tokenize=False, add_generation_prompt=True)
-    engine = Engine.from_pretrained(model_dir, device, config or EngineConfig(max_batch_size=1))
-    ids, = engine.generate([tokenizer(rendered)["input_ids"]], max_new_tokens, _read_eos_ids(model_dir, tokenizer))
-    return tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
 
 if __name__ == "__main__":

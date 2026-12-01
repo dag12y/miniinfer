@@ -78,6 +78,7 @@ class Engine:
         self._prefill = deque()
         self._decode = {}
         self._counts = Counter()
+        self._events = []
 
     @classmethod
     def from_pretrained(cls, model_dir: str | Path, device="cuda:0", config=None):
@@ -94,12 +95,16 @@ class Engine:
 
     @property
     def has_work(self):
-        return bool(self._jobs)
+        return bool(self._jobs or self._events)
 
     def submit(self, request_id, prompt_token_ids, max_new_tokens, eos_token_ids=()):
         prompt = tuple(prompt_token_ids)
         eos = frozenset(eos_token_ids)
-        if not request_id or request_id in self._jobs:
+        if (
+            not request_id
+            or request_id in self._jobs
+            or any(e.request_id == request_id for e in self._events)
+        ):
             raise ValueError("Request IDs must be nonempty and unique among live requests")
         if not prompt or type(max_new_tokens) is not int or max_new_tokens < 1:
             raise ValueError("A nonempty prompt and positive integer output limit are required")
@@ -124,9 +129,12 @@ class Engine:
             self._slots.append(req.slot)
 
     def cancel(self, request_id):
+        undelivered = len(self._events)
+        if undelivered:
+            self._events = [e for e in self._events if e.request_id != request_id]
         req = self._jobs.get(request_id)
         if req is None:
-            return False
+            return len(self._events) != undelivered
         if req.slot < 0:
             self._waiting.remove(req)
         elif req.output_count == 0:
@@ -190,13 +198,16 @@ class Engine:
     def step(self):
         # Separate the one-token decode from wide prefill to avoid padding
         # each decode row to the longest prompt. Every decoder runs each step.
-        events = []
+        # A prefill failure can follow successful decode in this same step.
+        # Deliver the committed output before running the next model call.
+        if self._events:
+            return self._take_events()
         decoding = list(self._decode.values())
         if decoding:
             logits = self._forward(decoding, [[r.last_token] for r in decoding])
             for req, token in zip(decoding, logits.argmax(-1).tolist(), strict=True):
                 req.position += 1
-                events.append(self._emit(req, token))
+                self._events.append(self._emit(req, token))
 
         self._admit()
         batch, chunks = [], []
@@ -229,7 +240,11 @@ class Engine:
             if ready:
                 picked = logits.argmax(-1).tolist()
                 for i, token in zip(ready, picked, strict=True):
-                    events.append(self._emit(batch[i], token))
+                    self._events.append(self._emit(batch[i], token))
+        return self._take_events()
+
+    def _take_events(self):
+        events, self._events = self._events, []
         return events
 
     def metrics(self):
