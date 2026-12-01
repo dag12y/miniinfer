@@ -176,8 +176,17 @@ class DecodeGraphs:
 
         def body():
             # The caller already pointed inactive rows at the scratch slot.
+            # Validation is skipped because reading positions back to the host
+            # would synchronize, and a stream cannot be captured while it syncs.
             model.decode_static(
-                entry.tokens, cache, entry.slots, entry.positions, width, entry.out, logits=entry.logits
+                entry.tokens,
+                cache,
+                entry.slots,
+                entry.positions,
+                width,
+                entry.out,
+                logits=entry.logits,
+                check=False,
             )
 
         entry.body = body

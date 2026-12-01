@@ -15,7 +15,7 @@ from transformers import PreTrainedTokenizerFast
 
 from miniinfer import replicas
 from miniinfer.engine import EngineConfig
-from miniinfer.model import ModelConfig, QwenModel
+from miniinfer.model import ModelConfig, ModelOptions, QwenModel
 from miniinfer.replicas import GenerationRequest, ReplicaBusy, ReplicaPool, WorkerUnavailable
 from miniinfer.serving import create_app
 
@@ -127,6 +127,36 @@ def test_chat_and_streaming_against_real_worker(tiny_chat_model, engine_config):
         assert client.post(url, json={**_chat(), "model": "missing"}).status_code == 404
         assert client.get("/metrics").json()["replicas"][0]["pending"] == 0
     assert not app.state.pool.status()[0]["ready"]
+
+
+@pytest.mark.parametrize("options", [
+    ModelOptions(),
+    ModelOptions(fused_norm=True, fused_qkv=True, fused_mlp=True),
+])
+def test_serving_matches_with_decode_graphs(tiny_chat_model, engine_config, options):
+    """The worker loads fused weights from disk and replays decode graphs eagerly."""
+    model_dir, _ = tiny_chat_model
+
+    def answers(config):
+        app = create_app(model_dir, ["cpu"], config, model_name="tiny-chat")
+        with TestClient(app) as client:
+            response = client.post("/v1/chat/completions", json=_chat())
+            assert response.status_code == 200, response.text
+            body = response.json()
+            return body["choices"], body["usage"]
+
+    plain = answers(replace(engine_config, decode_kv="view"))
+    graphed = answers(
+        replace(
+            engine_config,
+            decode_kv="view",
+            cuda_graphs=True,
+            fused_norm=options.fused_norm,
+            fused_qkv=options.fused_qkv,
+            fused_mlp=options.fused_mlp,
+        )
+    )
+    assert graphed == plain
 
 
 def test_generation_config_stop_token_is_counted_without_text(tiny_chat_model, engine_config):

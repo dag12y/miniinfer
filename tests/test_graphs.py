@@ -196,6 +196,25 @@ def test_graph_cache_is_bounded_and_reports_metrics():
     assert metrics["graph_backend"] == "eager"
 
 
+def test_capture_body_never_reads_a_device_value(monkeypatch):
+    """A host read of a device tensor synchronizes the stream and breaks capture."""
+    torch.manual_seed(17)
+    model = QwenModel(_tiny()).eval()
+    cache = model.allocate_cache(5, 48, decode_kv="view")
+    prompt = torch.randint(5, 97, (3, 11))
+    model(prompt, cache, torch.arange(3), torch.zeros(3, dtype=torch.long), torch.full((3,), 11))
+    graphs = DecodeGraphs(model, cache, pad_slot=4, width_buckets=(16,), backend="eager")
+
+    def forbidden(self):
+        raise AssertionError("The captured body read a device value")
+
+    monkeypatch.setattr(torch.Tensor, "item", forbidden)
+    out = graphs.decode([0, 1, 2, 4, 4], [11, 11, 11, 0, 0], [7, 8, 9, 0, 0])
+    assert out is not None
+    assert out.shape == (5,)
+    assert graphs.captures == 1
+
+
 @pytest.mark.parametrize("decode_kv", ["gather", "view"])
 @pytest.mark.parametrize("options", [
     ModelOptions(fused_qkv=True),
@@ -246,7 +265,7 @@ def test_engine_graph_serving_matches_eager(device, decode_kv, options):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     torch.manual_seed(11)
-    model = QwenModel(_tiny(), options).eval()
+    model = QwenModel(_tiny(), options).to(device).eval()
     prompts = [torch.randint(5, 97, (n,)).tolist() for n in (9, 5, 14, 7, 11, 6, 9, 13)]
 
     def run(graphs):

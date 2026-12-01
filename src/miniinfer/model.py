@@ -556,19 +556,25 @@ class QwenModel(nn.Module):
         out: Tensor,
         *,
         logits: Tensor | None = None,
+        check: bool = True,
     ) -> None:
         """Greedy one-token step over fixed shapes for CUDA graph replay.
 
         ``tokens``, ``slots`` and ``positions`` are stable device buffers the
         caller rewrites in place before each replay. ``width`` is a padded
         prefix width that must cover every position plus one.
+
+        ``check=False`` skips argument validation for the captured body: any
+        host read of a device tensor, such as ``positions.max().item()``,
+        synchronizes the stream and makes capture fail.
         """
-        if tokens.ndim != 1 or slots.shape != tokens.shape or positions.shape != tokens.shape:
-            raise ValueError("Decode graph inputs must be flat tensors of equal length")
-        if tokens.numel() != cache.keys.shape[1]:
-            raise ValueError("A decode graph batch must cover the whole KV slot axis")
-        if positions.numel() and int(positions.max()) >= width:
-            raise ValueError("Padded prefix width must exceed every position")
+        if check:
+            if tokens.ndim != 1 or slots.shape != tokens.shape or positions.shape != tokens.shape:
+                raise ValueError("Decode graph inputs must be flat tensors of equal length")
+            if tokens.numel() != cache.keys.shape[1]:
+                raise ValueError("A decode graph batch must cover the whole KV slot axis")
+            if positions.numel() and int(positions.max()) >= width:
+                raise ValueError("Padded prefix width must exceed every position")
         columns = self.column_index(width)
         # A boolean mask keeps the same convention as the eager path and lets
         # SDPA reach its fused attention kernel instead of its math fallback.
