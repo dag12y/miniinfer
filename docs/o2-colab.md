@@ -76,7 +76,7 @@ import subprocess, sys
 subprocess.run([sys.executable, "-u", "scripts/o2_run.py", str(previous)], cwd=o2, check=True)
 ```
 
-Roughly 20 minutes on a T4. Progress streams one line per arm and phase. Each arm
+Roughly half an hour on a T4. Progress streams one line per arm and phase. Each arm
 is written to `results/arms.json` as soon as it finishes, so an interrupted run
 still leaves usable evidence.
 
