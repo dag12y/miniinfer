@@ -1,0 +1,12 @@
+{
+  "name": "Tesla T4",
+  "capability": [
+    7,
+    5
+  ],
+  "memory_bytes": 15637086208,
+  "torch": "2.14.1+cu130",
+  "torch_path": "/usr/local/lib/python3.13/dist-packages/torch/__init__.py",
+  "cuda": "13.0",
+  "fp16_matmul": "passed"
+}

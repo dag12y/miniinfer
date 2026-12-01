@@ -1,0 +1,48 @@
+{
+  "workload": "synthetic offline, zero prefix cache",
+  "model_dir": "/root/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "environment": {
+    "python": "3.13.16",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "packages": {
+      "torch": "2.14.1+cu130",
+      "transformers": "5.22.1",
+      "tokenizers": "0.23.3",
+      "safetensors": "0.8.0",
+      "triton": "3.8.0",
+      "fastapi": "0.141.1"
+    },
+    "torch_cuda": "13.0",
+    "cuda_devices": [
+      {
+        "index": 0,
+        "name": "Tesla T4",
+        "capability": [
+          7,
+          5
+        ],
+        "memory_bytes": 15637086208
+      }
+    ]
+  },
+  "prompt_length": 1440,
+  "tokens_per_request": 16,
+  "runs": [
+    {
+      "batch_size": 1,
+      "prefill_s": 0.641435455000078,
+      "prompt_tok_s": 2244.9647720203193,
+      "decode_step_median_s": 0.04110971200009317,
+      "decode_tok_s": 23.631226505619715,
+      "peak_allocated_bytes": 3857040896
+    },
+    {
+      "batch_size": 16,
+      "prefill_s": 5.355332576999899,
+      "prompt_tok_s": 4302.253813134272,
+      "decode_step_median_s": 0.04163176500003374,
+      "decode_tok_s": 369.9722733528685,
+      "peak_allocated_bytes": 5242311168
+    }
+  ]
+}

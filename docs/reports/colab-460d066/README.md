@@ -1,0 +1,9 @@
+# First single-T4 baseline
+
+Engine 460d066, Colab FP16. The 300 timed requests generated 22,623 tokens in 69.7 seconds, or 324.7 output tokens/s. Median and p99 TTFT were 0.190 and 1.981 seconds. Peak device memory was 7,305 MiB. The server completed the two starter warmups and 300 measured requests with zero failures. Counters covering both phases show 301/302 prefix hits and 53.75% batch utilization. The 73 GPU telemetry samples span 0–99% utilization with a median of 86%.
+
+Five tiny CUDA cases and the real-checkpoint parity test passed. Across two prompts and eight greedy steps per prompt, 16/16 IDs matched HF and the largest observed absolute logit difference was 0.046875. Dev accuracy was 23/50 versus the historical vLLM aggregate of 24/50. Neither historical aggregate identifies discrepant question IDs. Scheduling, numerical margins, stopping and the last-number scorer remain possible contributors. Compare per-ID predictions before attributing the net difference.
+
+The synthetic trace covers two batch-16 decode steps at context widths 1,441 and 1,442. There are 56 K/V gathers at each width (28 layers × 2 tensors), with input shapes [16, 2, context, 128]. Those kernels took 20.469 ms. The other two index_select calls read embeddings. Total self CUDA time for index_select was 20.494 ms (31.38%), versus 28.701 ms (43.94%) for mm and 6.777 ms (10.38%) for efficient attention. There were 2,400 cudaLaunchKernel runtime calls and 2,794 device kernel events across all launch APIs. The trace measures synthetic decode rather than the 300-request HTTP workload. Prefix restoration is outside this trace.
+
+The original ZIP is retained locally in artifacts/baseline with SHA-256 ec36818d4cce490b7240833aa744c3caf2d0865f5129d4a88753e56bda59964b. Files alongside this report are original measurement outputs.

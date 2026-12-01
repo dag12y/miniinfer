@@ -1,0 +1,5 @@
+{
+  "status": "complete",
+  "replicas": 1,
+  "dual_gpu": "skipped"
+}
