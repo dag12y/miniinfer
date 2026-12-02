@@ -13,7 +13,6 @@ import traceback
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
 from miniinfer.graphs import DecodeGraphs
 from miniinfer.model import ModelOptions, QwenModel
@@ -59,6 +58,8 @@ def run(model_path: Path):
     left, right = baseline.allocate_cache(1, 32), candidate.allocate_cache(1, 32)
     logits_a = baseline(prompt, left, slots, torch.tensor([0], device="cuda"), length)
     logits_b = candidate(prompt, right, slots, torch.tensor([0], device="cuda"), length)
+    prompt_delta = float((logits_a.float() - logits_b.float()).abs().max().item())
+    prompt_token_mismatch = int((logits_a.argmax(-1) != logits_b.argmax(-1)).sum().item())
     decode = []
     for step in range(8):
         token = logits_a.argmax(-1)
@@ -73,30 +74,48 @@ def run(model_path: Path):
 
     # A one-live-row graph exercises decode_static's M=2 vocabulary projection.
     graph_cache = candidate.allocate_cache(4, 32)
+    graph_reference = candidate.allocate_cache(4, 32)
+    graph_prompt = prompt
+    candidate(graph_prompt, graph_cache, torch.tensor([0], device="cuda"),
+              torch.tensor([0], device="cuda"), length)
+    candidate(graph_prompt, graph_reference, torch.tensor([0], device="cuda"),
+              torch.tensor([0], device="cuda"), length)
+    graph_token = torch.tensor([31], device="cuda")
+    graph_expected = candidate(graph_token[:, None], graph_reference,
+                               torch.tensor([0], device="cuda"), length,
+                               torch.ones_like(length))
     graph = DecodeGraphs(candidate, graph_cache, 3, keep_logits=True, width_buckets=(16, 32))
     capture_error = None
     try:
-        graph_out = graph.decode([0, 3, 3, 3], [12, 0, 0, 0], [7, 0, 0, 0])
+        graph_out = graph.decode([0, 3, 3, 3], [12, 0, 0, 0], [31, 0, 0, 0])
     except Exception as exc:  # Keep the numeric and GEMM evidence in the report.
         graph_out = None
         capture_error = f"{type(exc).__name__}: {exc}"
     capture_passed = graph_out is not None and graph.failed is None and graph.captures == 1
+    graph_delta = (float((graph.last_logits[0].float() - graph_expected[0].float()).abs().max().item())
+                   if graph_out is not None else None)
+    graph_token_mismatches = (int((graph.last_logits[0].argmax() != graph_expected[0].argmax()).item())
+                              if graph_out is not None else None)
 
     hidden = torch.randn(1, config.hidden_size, device="cuda", dtype=torch.float16)
-    weight = candidate.lm_head.weight
-    reference = F.linear(hidden, weight)
-    padded_hidden = torch.cat((hidden, torch.zeros_like(hidden)), dim=0)
-    padded = F.linear(padded_hidden, weight)[:1]
+    reference = baseline.project_vocab(hidden)
+    padded = candidate.project_vocab(hidden)
     projection_delta = float((reference.float() - padded.float()).abs().max().item())
-    baseline_timing = _measure(lambda: F.linear(hidden, weight))
-    padded_timing = _measure(lambda: F.linear(padded_hidden, weight)[:1])
+    baseline_timing = _measure(lambda: baseline.project_vocab(hidden))
+    padded_timing = _measure(lambda: candidate.project_vocab(hidden))
     performance_passed = padded_timing["median_ms"] < baseline_timing["median_ms"]
-    numerical_passed = (projection_delta < 0.05 and
+    numerical_passed = (projection_delta < 0.05 and prompt_delta < 0.05 and
+                        prompt_token_mismatch == 0 and graph_delta is not None and graph_delta < 0.05 and
+                        graph_token_mismatches == 0 and
                         all(row["logits_max_abs_delta"] < 0.05 and row["token_mismatches"] == 0 and
                             row["keys_max_abs_delta"] < 0.001 and row["values_max_abs_delta"] < 0.001
                             for row in decode))
     report.update({"gates": {"numerical": {"passed": numerical_passed,
                                              "projection_max_abs_delta": projection_delta,
+                                             "prompt_logits_max_abs_delta": prompt_delta,
+                                             "prompt_token_mismatches": prompt_token_mismatch,
+                                             "graph_logits_max_abs_delta": graph_delta,
+                                             "graph_token_mismatches": graph_token_mismatches,
                                              "multistep": decode},
                               "capture": {"passed": capture_passed, "error": capture_error,
                                           "metrics": graph.metrics()},
