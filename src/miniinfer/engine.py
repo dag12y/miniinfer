@@ -10,6 +10,8 @@ import torch
 
 from .model import ModelOptions, QwenModel
 from .prefix import PrefixCache
+from .timing import Timings
+from .timing import enabled as timing_enabled
 
 _PERCENTILES = (50, 95, 99)
 
@@ -185,6 +187,8 @@ class Engine:
         self._decode_rows = Counter()
         self._steps = deque(maxlen=4096 if config.instrument else 0)
         self._step_index = 0
+        self._timing = Timings(config.sample_window) if timing_enabled() else None
+        self._prefill_rows = Counter()
 
     @classmethod
     def from_pretrained(cls, model_dir: str | Path, device="cuda:0", config=None):
@@ -291,6 +295,8 @@ class Engine:
                 self._record("free_slots_at_admit", len(self._slots))
 
     def _forward(self, batch, rows, output_rows=None):
+        started = time.perf_counter() if self._timing is not None else 0.0
+        cuda_span = self._timing.cuda_start("model_cuda_ms", self.model.device) if self._timing else None
         width = max(map(len, rows))
         inputs = torch.tensor([list(row) + [0] * (width - len(row)) for row in rows])
         logits = self.model(
@@ -301,6 +307,9 @@ class Engine:
             torch.tensor(list(map(len, rows))),
             output_rows=output_rows, **({"greedy": True} if self.config.tp2 else {}),
         )
+        if self._timing is not None:
+            self._timing.cuda_end(cuda_span)
+            self._timing.record("model_host_ms", (time.perf_counter() - started) * 1000)
         self._counts["model_calls"] += 1
         self._counts["batch_rows"] += len(batch)
         self._counts["padded_input_positions"] += len(batch) * width
@@ -317,7 +326,12 @@ class Engine:
                 tokens[req.slot] = req.last_token
                 positions[req.slot] = req.position
                 slots[req.slot] = req.slot
+            started = time.perf_counter() if self._timing is not None else 0.0
+            cuda_span = self._timing.cuda_start("graph_cuda_ms", self.model.device) if self._timing else None
             out = self.graphs.decode(slots, positions, tokens)
+            if self._timing is not None:
+                self._timing.cuda_end(cuda_span)
+                self._timing.record("graph_host_ms", (time.perf_counter() - started) * 1000)
             if self.config.tp2 and self.graphs.failed is not None:
                 raise RuntimeError(f"TP2 collective capture failed: {self.graphs.failed}")
             if out is not None:
@@ -389,6 +403,8 @@ class Engine:
             chunks.append(chunk)
             width = max(width, len(chunk))
         if batch:
+            if self._timing is not None:
+                self._prefill_rows[len(batch)] += 1
             self._counts["prefill_padded_tokens"] += len(batch) * width
             self._counts["prefill_batches"] += 1
             ready = [
@@ -449,6 +465,11 @@ class Engine:
             # [decoding rows, waiting, free slots, prefill rows, emitted events]
             counts["step_series"] = [list(row) for row in self._steps]
             counts["steps_observed"] = self._step_index
+        if self._timing is not None:
+            counts["timing"] = self._timing.summary()
+            counts["prefill_rows_histogram"] = {
+                str(k): v for k, v in sorted(self._prefill_rows.items())
+            }
         return counts
 
     def generate(self, prompts, max_new_tokens, eos_token_ids=()):
