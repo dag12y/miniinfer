@@ -19,6 +19,8 @@ def test_timing_samples_are_bounded_and_summarized():
     metrics = timing.summary()
     assert metrics["queue_ms"] == {"count": 3, "p50": 3.0, "p95": 3.9, "p99": 3.98}
     assert metrics["cuda_events_pending"] == 0
+    assert metrics["samples_dropped"] == 1
+    assert metrics["cuda_events_dropped"] == 0
 
 
 def test_engine_exposes_timings_only_when_enabled(monkeypatch):
@@ -34,5 +36,6 @@ def test_engine_exposes_timings_only_when_enabled(monkeypatch):
     enabled_engine = Engine(model, config)
     enabled_engine.generate([[1, 2]], 2)
     metrics = enabled_engine.metrics()
-    assert metrics["timing"]["model_host_ms"]["count"] > 0
+    assert metrics["timing"]["prefill_host_ms"]["count"] > 0
+    assert metrics["timing"]["decode_host_ms"]["count"] > 0
     assert metrics["prefill_rows_histogram"]

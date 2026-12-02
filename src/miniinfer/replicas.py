@@ -92,6 +92,15 @@ def _work(model_dir, device, config, incoming, outgoing):
 
         from miniinfer.chat import load_tokenizer, prompt_ids, stop_ids
         from miniinfer.engine import Engine
+        worker_timing = Timings(config.sample_window) if timing_enabled() else None
+
+        def send(message):
+            if worker_timing is None:
+                outgoing.send(message)
+                return
+            started = perf_counter()
+            outgoing.send(message)
+            worker_timing.record("worker_ipc_send_ms", (perf_counter() - started) * 1000)
 
         torch_device = torch.device(device[0] if config.tp2 else device)
         tokenizer = load_tokenizer(model_dir)
@@ -107,28 +116,43 @@ def _work(model_dir, device, config, incoming, outgoing):
         raw_audit = deque(maxlen=1024) if audit is not None else None
         audit_inputs = {}
         idle_seconds = 0.0
-        outgoing.send(("ready", None, None))
+        send(("ready", None, None))
         while True:
             for index in range(64):
                 try:
                     idle = index == 0 and not engine.has_work
                     if idle:
                         start = time.monotonic()
+                        idle_timing_start = perf_counter() if worker_timing is not None else 0.0
+                    receive_started = perf_counter() if worker_timing is not None else 0.0
                     command, request_id, payload = incoming.get(block=idle)
+                    if worker_timing is not None:
+                        worker_timing.record("worker_queue_receive_ms",
+                                             (perf_counter() - receive_started) * 1000)
                     if idle:
                         idle_seconds += time.monotonic() - start
+                        if worker_timing is not None:
+                            worker_timing.record("worker_idle_wait_ms",
+                                                 (perf_counter() - idle_timing_start) * 1000)
                 except Empty:
+                    if idle:
+                        idle_seconds += time.monotonic() - start
+                        if worker_timing is not None:
+                            worker_timing.record("worker_idle_wait_ms",
+                                                 (perf_counter() - idle_timing_start) * 1000)
                     break
                 if command == "stop":
-                    outgoing.send(("stopped", None, None))
+                    send(("stopped", None, None))
                     return
                 if command == "cancel":
                     if active.pop(request_id, None) is not None:
                         engine.cancel(request_id)
                     audit_inputs.pop(request_id, None)
-                    outgoing.send(("cancelled", request_id, None))
+                    send(("cancelled", request_id, None))
                 elif command == "metrics":
                     metrics = dict(engine.metrics(), idle_wait_s=idle_seconds)
+                    if worker_timing is not None:
+                        metrics["worker_timing"] = worker_timing.summary()
                     if torch_device.type == "cuda":
                         metrics.update(
                             peak_allocated_bytes=torch.cuda.max_memory_allocated(torch_device),
@@ -137,32 +161,40 @@ def _work(model_dir, device, config, incoming, outgoing):
                     if audit is not None:
                         metrics["token_audit"] = list(audit)
                         metrics["raw_token_audit"] = list(raw_audit)
-                    outgoing.send(("metrics", request_id, metrics))
+                    send(("metrics", request_id, metrics))
                 elif command == "generate":
                     if len(active) >= config.max_queue:
-                        outgoing.send(("busy", request_id, "Replica queue is full"))
+                        send(("busy", request_id, "Replica queue is full"))
                         continue
                     try:
+                        tokenize_started = perf_counter() if worker_timing is not None else 0.0
                         tokens = prompt_ids(tokenizer, payload.messages)
+                        if worker_timing is not None:
+                            worker_timing.record("prompt_tokenization_ms",
+                                                 (perf_counter() - tokenize_started) * 1000)
                     except Exception as exc:
-                        outgoing.send(("rejected", request_id, f"Could not render chat: {exc}"))
+                        send(("rejected", request_id, f"Could not render chat: {exc}"))
                         continue
                     try:
                         engine.submit(request_id, tokens, payload.max_new_tokens, eos_ids)
                     except ValueError as exc:
-                        outgoing.send(("rejected", request_id, str(exc)))
+                        send(("rejected", request_id, str(exc)))
                         continue
                     active[request_id] = _Decoding()
                     if audit is not None:
                         audit_inputs[request_id] = (_token_digest(tokens), payload.max_new_tokens)
-                    outgoing.send(("accepted", request_id, len(tokens)))
+                    send(("accepted", request_id, len(tokens)))
 
             if not engine.has_work:
                 continue
             events = []
             for event in engine.step():
                 decoding = active[event.request_id]
+                decode_started = perf_counter() if worker_timing is not None else 0.0
                 chunk = decoding.event(tokenizer, event.token_id, event.finish_reason, eos_ids)
+                if worker_timing is not None:
+                    worker_timing.record("full_history_detokenization_ms",
+                                         (perf_counter() - decode_started) * 1000)
                 if chunk.text or chunk.finish_reason is not None:
                     events.append((event.request_id, chunk))
                 if chunk.finish_reason is not None:
@@ -175,7 +207,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                         raw_audit.append([prompt_hash, limit, ids])
                     del active[event.request_id]
             if events:
-                outgoing.send(("events", None, events))
+                send(("events", None, events))
     except Exception as exc:
         logger.exception("Replica on %s failed", device)
         outgoing.send(("failed", None, f"{device}: {exc}"))
@@ -294,6 +326,7 @@ class ReplicaPool:
             elif kind == "stopped":
                 replica.stopped = True
             elif kind == "events":
+                process_started = perf_counter() if replica.timings is not None else 0.0
                 for event_id, event in payload:
                     job = self._jobs.get(event_id)
                     if job is not None:
@@ -309,6 +342,9 @@ class ReplicaPool:
                             job.events.put_nowait(event)
                         if event.finish_reason is not None:
                             self._release(event_id)
+                if replica.timings is not None:
+                    replica.timings.record("parent_event_processing_ms",
+                                           (perf_counter() - process_started) * 1000)
             elif kind == "metrics":
                 future = self._metrics.pop(index, None)
                 if future is not None and not future.done():

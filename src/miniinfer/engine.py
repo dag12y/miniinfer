@@ -189,6 +189,8 @@ class Engine:
         self._step_index = 0
         self._timing = Timings(config.sample_window) if timing_enabled() else None
         self._prefill_rows = Counter()
+        if self.graphs is not None:
+            self.graphs.timings = self._timing
 
     @classmethod
     def from_pretrained(cls, model_dir: str | Path, device="cuda:0", config=None):
@@ -295,21 +297,31 @@ class Engine:
                 self._record("free_slots_at_admit", len(self._slots))
 
     def _forward(self, batch, rows, output_rows=None):
+        phase = "prefill" if output_rows is not None else "decode"
         started = time.perf_counter() if self._timing is not None else 0.0
-        cuda_span = self._timing.cuda_start("model_cuda_ms", self.model.device) if self._timing else None
+        batch_size = len(batch)
+        cuda_span = (self._timing.cuda_start(f"{phase}_cuda_batch_{batch_size}_ms", self.model.device)
+                     if self._timing else None)
+        metadata_started = started
         width = max(map(len, rows))
         inputs = torch.tensor([list(row) + [0] * (width - len(row)) for row in rows])
+        slots = torch.tensor([r.slot for r in batch])
+        positions = torch.tensor([r.position for r in batch])
+        lengths = torch.tensor(list(map(len, rows)))
+        if self._timing is not None:
+            self._timing.record(f"{phase}_metadata_host_ms", (time.perf_counter() - metadata_started) * 1000)
+            model_started = time.perf_counter()
         logits = self.model(
             inputs,
             self.cache,
-            torch.tensor([r.slot for r in batch]),
-            torch.tensor([r.position for r in batch]),
-            torch.tensor(list(map(len, rows))),
+            slots,
+            positions,
+            lengths,
             output_rows=output_rows, **({"greedy": True} if self.config.tp2 else {}),
         )
         if self._timing is not None:
             self._timing.cuda_end(cuda_span)
-            self._timing.record("model_host_ms", (time.perf_counter() - started) * 1000)
+            self._timing.record(f"{phase}_host_ms", (time.perf_counter() - model_started) * 1000)
         self._counts["model_calls"] += 1
         self._counts["batch_rows"] += len(batch)
         self._counts["padded_input_positions"] += len(batch) * width
@@ -318,6 +330,7 @@ class Engine:
     def _decode_tokens(self, decoding):
         """Next greedy token per decoding request, preferring a captured graph."""
         if self.graphs is not None:
+            metadata_started = time.perf_counter() if self._timing is not None else 0.0
             rows = self.graphs.rows
             tokens = [0] * rows
             positions = [0] * rows
@@ -326,23 +339,31 @@ class Engine:
                 tokens[req.slot] = req.last_token
                 positions[req.slot] = req.position
                 slots[req.slot] = req.slot
+            if self._timing is not None:
+                self._timing.record("decode_metadata_host_ms",
+                                    (time.perf_counter() - metadata_started) * 1000)
             started = time.perf_counter() if self._timing is not None else 0.0
-            cuda_span = self._timing.cuda_start("graph_cuda_ms", self.model.device) if self._timing else None
             out = self.graphs.decode(slots, positions, tokens)
             if self._timing is not None:
-                self._timing.cuda_end(cuda_span)
-                self._timing.record("graph_host_ms", (time.perf_counter() - started) * 1000)
+                self._timing.record("graph_dispatch_host_ms", (time.perf_counter() - started) * 1000)
             if self.config.tp2 and self.graphs.failed is not None:
                 raise RuntimeError(f"TP2 collective capture failed: {self.graphs.failed}")
             if out is not None:
+                copied = time.perf_counter() if self._timing is not None else 0.0
                 picked = out.tolist()
+                if self._timing is not None:
+                    self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
                 self.cache.graph_steps += 1
                 self._counts["model_calls"] += 1
                 self._counts["batch_rows"] += len(decoding)
                 self._counts["graph_rows"] += len(decoding)
                 return [picked[req.slot] for req in decoding]
         logits = self._forward(decoding, [[r.last_token] for r in decoding])
-        return (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+        copied = time.perf_counter() if self._timing is not None else 0.0
+        result = (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+        if self._timing is not None:
+            self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
+        return result
 
     def _emit(self, req, token):
         if req.first_token is None and self.config.instrument:
@@ -386,6 +407,7 @@ class Engine:
             if self.config.instrument:
                 self._decode_rows[len(decoding)] += 1
 
+        scheduler_started = time.perf_counter() if self._timing is not None else 0.0
         self._admit()
         batch, chunks = [], []
         width = 0
@@ -402,6 +424,9 @@ class Engine:
             batch.append(req)
             chunks.append(chunk)
             width = max(width, len(chunk))
+        if self._timing is not None:
+            self._timing.record("prefill_scheduler_host_ms",
+                                (time.perf_counter() - scheduler_started) * 1000)
         if batch:
             if self._timing is not None:
                 self._prefill_rows[len(batch)] += 1
@@ -422,7 +447,10 @@ class Engine:
                 if req.position < len(req.prompt):
                     self._prefill.append(req)
             if ready:
+                copied = time.perf_counter() if self._timing is not None else 0.0
                 picked = (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+                if self._timing is not None:
+                    self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
                 for i, token in zip(ready, picked, strict=True):
                     self._events.append(self._emit(batch[i], token))
         if self.config.instrument:

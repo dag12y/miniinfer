@@ -18,9 +18,14 @@ class Timings:
 
     def __init__(self, capacity: int = 1024):
         self.samples = defaultdict(lambda: deque(maxlen=capacity))
-        self.pending = deque(maxlen=capacity)
+        self.capacity = capacity
+        self.pending = deque()
+        self.dropped_samples = defaultdict(int)
+        self.dropped_cuda_events = 0
 
     def record(self, name: str, milliseconds: float) -> None:
+        if len(self.samples[name]) == self.capacity:
+            self.dropped_samples[name] += 1
         self.samples[name].append(milliseconds)
 
     def cuda_start(self, name: str, device):
@@ -35,8 +40,9 @@ class Timings:
             return
         name, start, end, device = span
         end.record(torch.cuda.current_stream(device))
-        if len(self.pending) == self.pending.maxlen:
-            self._collect_one()
+        if len(self.pending) == self.capacity:
+            self.pending.popleft()
+            self.dropped_cuda_events += 1
         self.pending.append((name, start, end))
 
     def _collect_one(self) -> None:
@@ -65,4 +71,6 @@ class Timings:
                 row[f"p{percentile}"] = round(value, 3)
             result[name] = row
         result["cuda_events_pending"] = len(self.pending)
+        result["cuda_events_dropped"] = self.dropped_cuda_events
+        result["samples_dropped"] = sum(self.dropped_samples.values())
         return result
