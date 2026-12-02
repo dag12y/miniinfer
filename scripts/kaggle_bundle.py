@@ -15,6 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL_REVISION = "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
 HARNESS_SHA = "5facd15a8e6f616bb50fc820c75600488b84c990ab868b1581df806b185f0aca"
 
+FINAL_INPUTS = {
+    "bench.py": "5facd15a8e6f616bb50fc820c75600488b84c990ab868b1581df806b185f0aca",
+    "data/workload.jsonl": "38a1539db26cdbb96ce969e6c7966b4baf3136ac94f1267eb7f96ebdd66ac0e9",
+    "data/dev.csv": "baea2677a341853cd7bcc9cfa5f5d2c546b37ec2b2e1a527751b862b8ec637a5",
+    "data/test.csv": "251c09feece4977c2584b5b5d378c4ef41a00c7c21300fe45dea68a4e119d4f6",
+    "data/sample_submission.csv": "96f691cde8bc88a52a54087dd69b414869493217fe7beeefb2a7cf798f560e94"
+}
+
 
 def build(owner, harness, output, revision, mode):
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", owner):
@@ -107,6 +115,8 @@ subprocess.run([py, '-m', 'pip', 'install', '--disable-pip-version-check', '-e',
 
 def build_final(owner, harness, output, revision):
     """Build the final dual-T4 experiment into the existing private kernel."""
+    if revision != MODEL_REVISION:
+        raise ValueError("Final qualification requires the pinned FP16 checkpoint")
     competition = harness.parents[2]
     starter = competition / "llm-inference-sprint-2026-starter.ipynb"
     data = competition / "data"
@@ -129,13 +139,15 @@ def build_final(owner, harness, output, revision):
     paths = [
         *sorted((ROOT / "src/miniinfer").glob("*.py")),
         *(ROOT / f"scripts/{name}.py" for name in
-          ("final_run", "o2_run", "kaggle_run", "colab_run", "profile_cuda")),
+          ("final_run", "o2_run", "kaggle_run", "colab_run", "profile_cuda", "sprint_diagnostics")),
         *(ROOT / f"tests/{name}.py" for name in
           ("test_final_gpu", "test_o1_parity", "test_o2_graph_parity")),
-        ROOT / "pyproject.toml", ROOT / "LICENSE",
+        ROOT / "pyproject.toml", ROOT / "LICENSE", ROOT / "README.md",
     ]
     source_files = {str(path.relative_to(ROOT)): path.read_bytes() for path in paths}
     manifest = {
+        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "checkpoint_revision": revision,
         "competition_starter_sha256": hashlib.sha256(notebook_raw).hexdigest(),
         "competition_rules_checked": ["Qwen2.5-1.5B-Instruct", "2x T4", "unchanged bench.py",
                                        "300 requests at concurrency 32", "p99 TTFT <= 1.5 s",
@@ -143,6 +155,15 @@ def build_final(owner, harness, output, revision):
         "harness": {name: hashlib.sha256(raw).hexdigest() for name, raw in harness_files.items()},
         "files": {name: hashlib.sha256(raw).hexdigest() for name, raw in source_files.items()},
     }
+    expected_ids = [row["id"] for row in sample_rows]
+    if len(set(expected_ids)) != 200 or expected_ids != [row["id"] for row in test_rows]:
+        raise ValueError("Sample submission IDs differ from the original test set")
+    if manifest["harness"] != FINAL_INPUTS:
+        raise ValueError("Qualification inputs differ from the verified dual-T4 run")
+    dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *source_files], cwd=ROOT)
+    if dirty.returncode or any(subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                               cwd=ROOT, capture_output=True).returncode for name in source_files):
+        raise ValueError("Commit the bundled source before recording a qualification revision")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, raw in source_files.items():
@@ -151,12 +172,19 @@ def build_final(owner, harness, output, revision):
         archive.writestr("final-manifest.json", json.dumps(manifest, indent=2))
     encoded = base64.b64encode(buffer.getvalue()).decode()
     setup = f"""import base64, io, pathlib, shutil, subprocess, sys, zipfile
+import torch
+cuda_torch = str(torch.__version__)
 root = pathlib.Path('/kaggle/working/miniinfer-src')
-root.mkdir(parents=True, exist_ok=True)
+root.mkdir(parents=True, exist_ok=False)
 zipfile.ZipFile(io.BytesIO(base64.b64decode({encoded!r}))).extractall(root)
 sys.path.insert(0, str(root))
+constraint = root / 'torch-constraint.txt'
+constraint.write_text('torch==' + cuda_torch)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
-                '-e', str(root) + '[serve,bench]', 'pytest>=8', 'transformers==4.57.6'], check=True)
+                '-c', str(constraint), '-e', str(root) + '[serve,bench]', 'pytest>=8', 'transformers==4.57.6'], check=True)
+subprocess.run([sys.executable, '-c', "import torch; assert torch.__version__ == " + repr(cuda_torch)], check=True)
+assert torch.cuda.device_count() == 2 and all(torch.cuda.get_device_capability(i) == (7, 5)
+    and 'T4' in torch.cuda.get_device_name(i) for i in range(2)), 'Expected dual Tesla T4'
 import bench
 source = bench.find_data_dir()
 base = pathlib.Path('/kaggle/working/miniinfer-input')
@@ -166,7 +194,7 @@ for name in ('workload.jsonl', 'dev.csv', 'test.csv', 'sample_submission.csv'):
     shutil.copyfile(source / name, base / 'data' / name)
 """
     run = """subprocess.run([sys.executable, '-u', '-m', 'scripts.final_run', '--base', str(base),
-                '--output', '/kaggle/working/miniinfer-results', '--minutes', '240'],
+                '--output', '/kaggle/working/miniinfer-results', '--minutes', '120'],
                cwd=root, check=True)
 print('Incremental archive:', '/kaggle/working/miniinfer-final-results.zip')
 """

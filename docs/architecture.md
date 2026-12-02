@@ -1,5 +1,7 @@
 # Architecture
 
+The December dual-T4 sprint supersedes earlier validation plans. See the [measured baseline, candidate matrix and recovery instructions](reports/dual-t4-sprint.md).
+
 ## Request and model execution
 
 FastAPI validates text chat requests and routes them to the ready replica with the fewest outstanding jobs. Round-robin resolves ties. Each spawned process loads its own safetensors checkpoint and tokenizer. Rendering uses the tokenizer's original chat template with the generation prompt enabled, followed by normal tokenization. Generation config supplies the EOS IDs. The worker counts the sampled EOS in usage, omits special tokens from text and delays incomplete UTF-8 sequences. A worker failure terminates its live streams and leaves healthy replicas available.

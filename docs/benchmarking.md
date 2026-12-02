@@ -1,5 +1,7 @@
 # Reproduce a Kaggle experiment
 
+The December dual-T4 sprint supersedes earlier validation plans. See the [measured baseline, candidate matrix and recovery instructions](reports/dual-t4-sprint.md).
+
 The private notebook ID is **dagmyibabe/miniinfer-t4-validation**. Build locally at any time. Launch after the existing M3 experiment finishes and the two T4s are available. These commands run from the MiniInfer checkout.
 
 ```bash

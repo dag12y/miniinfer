@@ -22,6 +22,7 @@ def main():
     p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
     p.add_argument("--fused-norm", action="store_true")
     p.add_argument("--fused-qkv", action="store_true")
+    p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
     p.add_argument("--fused-mlp", action="store_true")
     p.add_argument("--prefill-chunk-size", type=int)
     p.add_argument("--trace", action="store_true", help="Record a separate decode operator trace")
@@ -41,6 +42,7 @@ def main():
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
+        compact_decode=args.compact_decode,
     )
     engine = Engine.from_pretrained(args.model_dir, "cuda:0", config)
     args.output.mkdir(parents=True, exist_ok=True)

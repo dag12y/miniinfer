@@ -5,6 +5,7 @@ import csv
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import shutil
 import signal
@@ -15,6 +16,7 @@ import traceback
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from statistics import mean, median, stdev
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts.o2_run import verify, write
@@ -24,20 +26,20 @@ MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 URL = "http://127.0.0.1:8000"
 TTFT_LIMIT = 1.5
 ACCURACY_TOLERANCE = 0.04
-O1 = {}
-PROJECTIONS = {"fused_qkv": True, "fused_mlp": True}
-NORMS = {"fused_norm": True}
-GRAPHS = {"cuda_graphs": True}
+STABLE = {"decode_kv": "view", "fused_norm": True}
 ARMS = {
-    "control": {"decode_kv": "gather"},
-    "o1": O1,
-    "norm": NORMS,
-    "projections": PROJECTIONS,
-    "graphs": GRAPHS,
-    "combined": NORMS | PROJECTIONS | GRAPHS,
+    "control": STABLE,
+    "qkv": STABLE | {"fused_qkv": True},
+    "gate_up": STABLE | {"fused_mlp": True},
+    "both": STABLE | {"fused_qkv": True, "fused_mlp": True},
+    "decode_metadata": STABLE | {"compact_decode": True},
+    "chunk512": STABLE | {"prefill_chunk_size": 512},
+    "chunk1024": STABLE | {"prefill_chunk_size": 1024},
 }
-TIMEOUT = {"environment": 60, "reference": 600, "gate": 300, "screen": 240, "full": 900,
-           "profile": 240, "submission": 900}
+TIMEOUT = {"environment": 60, "reference": 600, "diagnostics": 180, "gate": 240, "screen": 120,
+           "full": 420, "repro": 240, "profile": 180, "submission": 450}
+REPRO_RUNS = 3
+PREVIOUS_TOK_S = 668.1
 
 
 def flags(arm):
@@ -46,8 +48,6 @@ def flags(arm):
         result.append("--" + name.replace("_", "-"))
         if value is not True:
             result.append(str(value))
-    if arm != "control":
-        result += ["--decode-kv", "view"]
     return result
 
 
@@ -172,17 +172,20 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
             metrics.setdefault(f"{key}_p{p}_{unit}",
                                float(np.percentile([row[key] for row in rows], p)) * scale)
     audit = []
+    raw_audit = []
     next_previous = {}
     for i, replica in enumerate(replicas):
         sequence = replica.pop("token_audit")
         start = len(previous.get(i, {}).get("token_audit", []))
         audit.extend(sequence[start:])
+        raw_audit.extend(replica.pop("raw_token_audit")[start:])
         next_previous[i] = {"token_audit": sequence, "graph_replay_steps": replica.get("graph_replay_steps", 0),
                             "graph_fallback_steps": replica.get("graph_fallback_steps", 0),
                             "completed": replica.get("completed", 0)}
-    if len(audit) != len(workload) + warmup:
+    if len(audit) != len(workload) + warmup or len(raw_audit) != len(audit):
         raise RuntimeError("Incomplete token audit")
     write(dest / f"{phase}-token-audit.json", audit)
+    write(dest / f"{phase}-raw-token-audit.json", raw_audit)
     replay = sum(replica.get("graph_replay_steps", 0) - previous.get(i, {}).get("graph_replay_steps", 0)
                  for i, replica in enumerate(replicas))
     fallback = sum(replica.get("graph_fallback_steps", 0) - previous.get(i, {}).get("graph_fallback_steps", 0)
@@ -198,50 +201,53 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
         {k: v for k, v in row.items() if k != "text"} |
         {"text_sha256": hashlib.sha256(row["text"].encode()).hexdigest()} for row in rows
     ])
-    if arm in ("graphs", "combined") and (
-        any(replica.get("graph_failure") for replica in replicas) or replay <= fallback
-    ):
-        raise RuntimeError("The workload did not sustain CUDA graph replay")
+    if any(count <= 0 for count in counts):
+        raise RuntimeError("A replica served no requests in the timed phase")
     return next_previous
 
 
-def run_benchmark(bench, kr, model, arm, dest, workload, dev, screening):
+def run_benchmark(bench, kr, model, arm, dest, workload, dev, stage):
     from scripts.o2_run import score
 
     dest.mkdir(exist_ok=True)
-    if screening:
+    if stage == "screen":
         # First two original requests plus two concurrency waves across the stream.
         workload = workload[:2] + [workload[2 + i * (len(workload) - 2) // 62] for i in range(62)]
         phases = [("screen", 2)]
     else:
-        phases = [("fresh", 2), ("warm", 0)]
+        phases = [("fresh", 2)] if stage == "repro" else [("fresh", 2), ("warm", 0)]
     expected = 0
     previous = {}
     with server(model, arm, dest / "server.log"):
         for phase, warmup in phases:
             expected += len(workload) + warmup
             previous = capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, previous)
-    if screening:
+    if stage == "screen":
         return
     with server(model, arm, dest / "dev-server.log"):
         previous_audits = {}
-        for idx, phase in enumerate(("fresh", "warm"), 1):
+        for idx, (phase, _) in enumerate(phases, 1):
             with capture_rows(bench) as calls:
                 predictions = bench.run_answers(URL, MODEL, [row["question"] for row in dev])
             replicas = kr.replica_metrics(URL, 2)
             kr.check_completions(replicas, idx * len(dev))
-            audit = []
+            audit, raw_audit = [], []
             for i, replica in enumerate(replicas):
                 sequence = replica.get("token_audit", [])
-                audit.extend(sequence[len(previous_audits.get(i, [])):])
+                start = len(previous_audits.get(i, []))
+                audit.extend(sequence[start:])
+                raw_audit.extend(replica["raw_token_audit"][start:])
                 previous_audits[i] = sequence
-            if len(audit) != len(dev):
+            if len(audit) != len(dev) or len(raw_audit) != len(dev):
                 raise RuntimeError("Incomplete dev token audit")
             write(dest / f"dev-{phase}-token-audit.json", audit)
+            write(dest / f"dev-{phase}-raw-token-audit.json", raw_audit)
             result = score(bench, dev, predictions)
             for row, raw in zip(result["rows"], calls[-1], strict=True):
                 row["output_tokens"] = raw["out_tokens"]
                 row["text_sha256"] = hashlib.sha256(raw["text"].encode()).hexdigest()
+            if any(row["output_tokens"] <= 0 for row in result["rows"]):
+                raise RuntimeError("Incomplete dev responses")
             write(dest / f"dev-{phase}.json", result)
 
 
@@ -250,13 +256,14 @@ def reference_dev(bench, model, dev, out):
     from transformers import AutoModelForCausalLM
 
     from miniinfer.chat import load_tokenizer, prompt_ids, stop_ids
+    from miniinfer.replicas import _token_digest
     from scripts.o2_run import score
 
     tokenizer = load_tokenizer(model)
     reference = AutoModelForCausalLM.from_pretrained(model, torch_dtype=torch.float16, local_files_only=True)
     reference = reference.to("cuda").eval()
     eos = stop_ids(model, tokenizer)
-    predictions, lengths = [], []
+    predictions, audit = [], []
     with torch.inference_mode():
         for row in dev:
             messages = [{"role": "user", "content": row["question"] + "\n\n" + bench.EVAL_INSTRUCTION}]
@@ -265,12 +272,13 @@ def reference_dev(bench, model, dev, out):
                 ids, attention_mask=torch.ones_like(ids), do_sample=False,
                 max_new_tokens=320, pad_token_id=tokenizer.eos_token_id, eos_token_id=list(eos),
             )[0, ids.shape[1]:]
-            lengths.append(out_ids.numel())
+            audit.append([_token_digest(ids[0].tolist()), 320, out_ids.tolist()])
             text = tokenizer.decode(out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
             predictions.append(bench.last_number(text) or "")
     result = score(bench, dev, predictions)
-    for row, length in zip(result["rows"], lengths, strict=True):
-        row["output_tokens"] = length
+    write(out / "hf-dev-raw-token-audit.json", audit)
+    for row, (prompt, _, tokens) in zip(result["rows"], audit, strict=True):
+        row.update(prompt_hash=prompt, output_tokens=len(tokens))
     write(out / "hf-dev.json", result)
 
 
@@ -303,13 +311,16 @@ def worker(stage, arm, base, model, out, suffix):
                         O2_PARITY_REPORT=str(out / arm / "component.json"),
                         O1_PARITY_REPORT=str(out / arm / "o1-parity.json"))
         colab.gpu_test(kr, "candidate", ["tests/test_final_gpu.py"], test_env)
-        if arm in ("o1", "control"):
+        if arm == "control":
             colab.gpu_test(kr, "o1", ["tests/test_o1_parity.py"], test_env)
-        if arm in ("graphs", "combined"):
-            selection = "graph_replay"
-            colab.gpu_test(kr, "component", ["tests/test_o2_graph_parity.py", "-k", selection], test_env)
-        if arm in ("projections", "combined"):
+        if ARMS[arm].get("fused_qkv") or ARMS[arm].get("fused_mlp"):
             colab.gpu_test(kr, "projection", ["tests/test_o2_graph_parity.py", "-k", "fused_"], test_env)
+        return
+    if stage == "diagnostics":
+        dest = out / arm / "diagnostics"
+        dest.mkdir(exist_ok=True)
+        subprocess.run([sys.executable, "-m", "scripts.sprint_diagnostics", "--model-dir", model,
+                        "--output", str(dest)], check=True)
         return
     if stage == "profile":
         from scripts.o2_run import trace_stats
@@ -339,86 +350,157 @@ def worker(stage, arm, base, model, out, suffix):
                 measured = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=2)
             replicas = kr.replica_metrics(URL, 2)
             kr.check_completions(replicas, len(workload) + 2)
-            if len(calls[-1]) != len(workload) or measured["ttft_p99_s"] > TTFT_LIMIT:
+            if (len(calls[-1]) != len(workload) or any(r["out_tokens"] <= 0 for r in calls[-1])
+                    or not (0 < measured["ttft_p99_s"] <= TTFT_LIMIT)
+                    or not (0 < measured["output_tok_s"] < math.inf)
+                    or any(r.get("failure") or r.get("completed", 0) <= 0 for r in replicas)):
                 raise RuntimeError("Submission workload failed the original timing gate")
-            answers = bench.run_answers(URL, MODEL, [row["question"] for row in test])
+            with capture_rows(bench) as answer_calls:
+                answers = bench.run_answers(URL, MODEL, [row["question"] for row in test])
+            if (len(answers) != len(test) or any(not answer.strip() for answer in answers)
+                    or any(r["out_tokens"] <= 0 for r in answer_calls[-1])):
+                raise RuntimeError("Incomplete test responses")
             kr.check_completions(kr.replica_metrics(URL, 2), len(workload) + 2 + len(test))
-        with (dest / "submission.csv").open("w", newline="") as file:
+        with (dest / "submission.tmp").open("w", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=("id", "answer", "tok_s", "ttft_p99_s"))
             writer.writeheader()
             writer.writerows({"id": row["id"], "answer": answer,
                               "tok_s": measured["output_tok_s"], "ttft_p99_s": measured["ttft_p99_s"]}
                              for row, answer in zip(test, answers, strict=True))
+        (dest / "submission.tmp").replace(dest / "submission.csv")
         write(dest / "submission-metrics.json", {"metrics": measured, "rows": len(answers),
               "workload": "original", "request_failures": 0, "replicas": replicas})
     else:
         phase = stage + suffix
-        run_benchmark(bench, kr, model, arm, out / arm / phase, workload, dev, stage == "screen")
+        run_benchmark(bench, kr, model, arm, out / arm / phase, workload, dev, stage)
 
 
 def screen_key(out, arm):
     row = load(out / arm / "screen/screen.json")
     ttft = row["ttft_p99_s"]
-    return (ttft > TTFT_LIMIT, max(0, ttft - TTFT_LIMIT), -row["output_tok_s"], row["peak_vram_mib"])
+    return (ttft > TTFT_LIMIT, max(0, ttft - TTFT_LIMIT), -row["output_tok_s"],
+            ttft > 1.3, ttft, row["peak_vram_mib"])
+
+
+def first_divergence(reference, actual):
+    for index, (left, right) in enumerate(zip(reference, actual)):
+        if left != right:
+            return {"index": index, "reference": left, "actual": right}
+    end = min(len(reference), len(actual))
+    if len(reference) != len(actual):
+        return {"index": end, "reference": reference[end] if end < len(reference) else None,
+                "actual": actual[end] if end < len(actual) else None}
+    return None
+
+
+def compare_dev_tokens(out, dest, phase, hf, grade):
+    audit = f"dev-{phase}-raw-token-audit.json"
+
+    def by_prompt(path):
+        rows = load(path)
+        indexed = {(prompt, limit): tokens for prompt, limit, tokens in rows}
+        if len(rows) != 50 or len(indexed) != len(rows) or any(not tokens for tokens in indexed.values()):
+            raise ValueError(f"Missing or ambiguous dev token audit in {path.name}")
+        return indexed
+
+    reference = by_prompt(out / "hf-dev-raw-token-audit.json")
+    control = by_prompt(out / "control/full" / audit)
+    observed = by_prompt(dest / audit)
+    expected = {(r["prompt_hash"], 320) for r in hf}
+    if not reference.keys() == control.keys() == observed.keys() == expected:
+        raise ValueError(f"Dev prompt hash or generation limit differs from the pinned HF reference for {phase}")
+    result = []
+    for teacher, candidate in zip(hf, grade["rows"], strict=True):
+        key = teacher["prompt_hash"], 320
+        actual = observed[key]
+        if len(actual) != candidate["output_tokens"] or len(reference[key]) != teacher["output_tokens"]:
+            raise ValueError(f"Dev token audit length mismatch for {candidate['id']}")
+        result.append({"id": candidate["id"], "prompt_hash": key[0], "limit": key[1],
+                       "output_tokens": len(actual), "hf_tokens": len(reference[key]),
+                       "control_tokens": len(control[key]), "hf_first_divergence": first_divergence(reference[key], actual),
+                       "control_first_divergence": first_divergence(control[key], actual)})
+    write(dest / f"dev-{phase}-divergence.json", result)
+    return sum(r["hf_first_divergence"] is None for r in result)
 
 
 def full_result(out, arm, accuracy_floor, suffix=""):
-    dest = out / arm / ("full" + suffix)
+    stage = "repro" if suffix else "full"
+    dest = out / arm / (stage + suffix)
     phases = {}
-    for phase in ("fresh", "warm"):
+    hf = load(out / "hf-dev.json")["rows"]
+    for phase in (("fresh",) if suffix else ("fresh", "warm")):
         timings = load(dest / f"{phase}.json")
-        phases[phase] = {key: value for key, value in timings.items() if key != "replicas"}
+        phases[phase] = row = {key: value for key, value in timings.items() if key != "replicas"}
         grade = load(dest / f"dev-{phase}.json")
-        phases[phase]["accuracy"] = grade["accuracy"]
-        hf = load(out / "hf-dev.json")["rows"] if (out / "hf-dev.json").is_file() else []
-        if hf:
-            phases[phase]["hf_prediction_matches"] = sum(
-                row["prediction"] == ref["prediction"] for row, ref in zip(grade["rows"], hf, strict=True)
-            )
-        control = out / "control/full"
-        for kind in (phase, f"dev-{phase}"):
-            baseline = control / f"{kind}-token-audit.json"
-            if baseline.is_file():
-                expected = Counter(map(tuple, load(baseline)))
-                actual = Counter(map(tuple, load(dest / f"{kind}-token-audit.json")))
-                prompts = Counter(tuple(row[:2]) for row in load(baseline))
-                if prompts != Counter(tuple(row[:2]) for row in load(dest / f"{kind}-token-audit.json")):
-                    raise ValueError(f"Prompt or generation limit mismatch for {arm}/{kind}")
-                phases[phase][f"{kind}_exact_token_sequences_matching_control"] = sum(
-                    (expected & actual).values()
-                )
-    # Both phases must preserve quality and requested stability; the official timing is fresh.
-    quality = min(row["accuracy"] for row in phases.values())
-    fresh, warm = phases["fresh"], phases["warm"]
+        row["accuracy"] = grade["accuracy"]
+        if (row["requests"] != 300 or row["concurrency"] != 32 or row["request_failures"] != 0
+                or len(grade["rows"]) != 50 or len(hf) != 50
+                or [r["id"] for r in hf] != [r["id"] for r in grade["rows"]]):
+            raise ValueError(f"Incomplete harness evidence for {arm}/{phase}")
+        if any(not math.isfinite(row[k]) or row[k] <= 0
+               for k in ("ttft_p99_s", "output_tok_s", "peak_vram_mib")):
+            raise ValueError(f"Invalid timing or memory evidence for {arm}/{phase}")
+        row["dev_exact_token_sequences_matching_hf"] = compare_dev_tokens(out, dest, phase, hf, grade)
+        row["hf_prediction_matches"] = sum(
+            r["prediction"] == ref["prediction"] for r, ref in zip(grade["rows"], hf, strict=True)
+        )
+        for kind, count in ((phase, 302 if phase == "fresh" else 300), (f"dev-{phase}", 50)):
+            name = f"{kind}-token-audit.json"
+            expected = Counter(map(tuple, load(out / "control/full" / name)))
+            actual = Counter(map(tuple, load(dest / name)))
+            prompts = Counter()
+            for (prompt, limit, _), n in expected.items():
+                prompts[prompt, limit] += n
+            observed = Counter()
+            for (prompt, limit, _), n in actual.items():
+                observed[prompt, limit] += n
+            if actual.total() != count or prompts != observed:
+                raise ValueError(f"Prompt or generation limit mismatch for {arm}/{kind}")
+            row[f"{kind}_exact_token_sequences_matching_control"] = (expected & actual).total()
     return {
-        "arm": arm, "flags": flags(arm), "phases": phases, "accuracy_pass": quality >= accuracy_floor,
-        "ttft_pass": fresh["ttft_p99_s"] <= TTFT_LIMIT,
-        "warm_ttft_pass": warm["ttft_p99_s"] <= TTFT_LIMIT,
-        "good_grade_throughput": fresh["output_tok_s"] >= 300,
+        "arm": arm, "flags": flags(arm), "phases": phases,
+        "accuracy_pass": all(r["accuracy"] >= accuracy_floor for r in phases.values()),
+        "ttft_pass": all(r["ttft_p99_s"] <= TTFT_LIMIT for r in phases.values()),
         "repeat": suffix or None,
     }
 
 
+def verify_submission(base, dest):
+    measured = load(dest / "submission-metrics.json")
+    metrics = measured["metrics"]
+    with (base / "data/test.csv").open() as file:
+        expected = [row["id"] for row in csv.DictReader(file)]
+    with (dest / "submission.csv").open() as file:
+        reader = csv.DictReader(file)
+        rows = list(reader)
+    if (reader.fieldnames != ["id", "answer", "tok_s", "ttft_p99_s"]
+            or len(set(expected)) != 200 or len(rows) != 200 or [r["id"] for r in rows] != expected
+            or measured["rows"] != 200 or measured["request_failures"] != 0
+            or metrics["requests"] != 300 or metrics["concurrency"] != 32
+            or not (0 < metrics["ttft_p99_s"] <= TTFT_LIMIT) or not (0 < metrics["output_tok_s"] < math.inf)
+            or any(not r["answer"].strip() or float(r["tok_s"]) != metrics["output_tok_s"]
+                   or float(r["ttft_p99_s"]) != metrics["ttft_p99_s"] for r in rows)):
+        raise ValueError("Submission rows or timing fields differ from the official workload evidence")
+    return metrics
+
+
 def full_key(row):
     fresh = row["phases"]["fresh"]
-    latency = fresh["ttft_p99_s"]
-    return (not row.get("stable", True), not row["accuracy_pass"], not row["ttft_pass"],
-            max(0, latency - TTFT_LIMIT),
-            -fresh["output_tok_s"], fresh["peak_vram_mib"])
+    return (not row["accuracy_pass"], not row["ttft_pass"], -fresh["output_tok_s"],
+            fresh["ttft_p99_s"] > 1.3, fresh["ttft_p99_s"], fresh["peak_vram_mib"])
 
 
 def select(summary):
     ranked = sorted(summary["full_results"], key=full_key)
     summary["ranked"] = ranked
-    control_available = not summary.get("control_failed", False)
-    eligible = [r for r in ranked if control_available and r.get("stable", True)
-                and r["accuracy_pass"] and r["ttft_pass"]]
+    eligible = [r for r in ranked if not summary.get("control_failed", True)
+                and r["accuracy_pass"] and r["ttft_pass"] and r.get("reproducible")
+                and r.get("submission_verified")]
     summary["recommendation"] = eligible[0]["arm"] if eligible else None
     summary["best_available_tradeoff"] = ranked[0]["arm"] if ranked else None
     summary["qualification"] = (
-        "Dual-T4 measurements clear the fresh latency limit and dev accuracy proxy; "
-        "hidden accuracy remains unverified."
-        if eligible else "No configuration satisfies the measured qualification constraints."
+        "Dual-T4 full, fresh-process repeats and submission pass measured gates. Hidden accuracy is unverified."
+        if eligible else "No configuration has completed qualification and submission."
     )
 
 
@@ -443,7 +525,12 @@ def suite(args):
                "budget_minutes": args.minutes, "workload": {"full": 300, "screen": 64, "concurrency": 32}}
     started = time.monotonic()
     deadline = started + 60 * args.minutes
-    screening_deadline = started + min(60 * 60, 0.55 * 60 * args.minutes)
+    # Protect the independent fresh processes and test generation before spending time on screens.
+    submission_deadline = deadline - 60
+    reproduction_deadline = submission_deadline - TIMEOUT["submission"]
+    full_deadline = reproduction_deadline - REPRO_RUNS * TIMEOUT["repro"]
+    screening_deadline = min(started + 0.40 * 60 * args.minutes,
+                             full_deadline - 4 * TIMEOUT["full"])
 
     def save(stage):
         summary["stage"] = stage
@@ -452,8 +539,12 @@ def suite(args):
         snapshot(out, args.mirror)
 
     def run(stage, arm=None, suffix=""):
-        limit = screening_deadline if stage in ("gate", "screen") else deadline
+        limit = {"gate": screening_deadline, "screen": screening_deadline, "reference": screening_deadline,
+                 "diagnostics": screening_deadline, "full": full_deadline, "repro": reproduction_deadline,
+                 "submission": submission_deadline}.get(stage, deadline)
+        stage_start = time.monotonic()
         record = invoke(stage, arm, base, model, out, env, limit, suffix)
+        record.update(stage=stage, arm=arm, suffix=suffix, elapsed_s=round(time.monotonic() - stage_start, 2))
         results = summary["arms"][arm] if arm else summary
         results[stage + suffix] = record
         save(stage + suffix)
@@ -474,85 +565,106 @@ def suite(args):
                     if candidate.name == REVISION and candidate.is_dir():
                         model = str(candidate)
                         break
+        model = model or ""
+        if not run("environment"):
+            raise RuntimeError("Environment validation failed")
         model = model or checkpoint()
         path = Path(model)
         weights = {p.name: p.stat().st_size for p in path.glob("*.safetensors") if p.is_file()}
-        if path.name != REVISION or not weights or not (path / "config.json").is_file():
+        if path.name != REVISION or not weights or min(weights.values()) <= 0 or not (path / "config.json").is_file():
             raise ValueError("Pinned checkpoint missing. Recover its Hugging Face snapshot first.")
         write(out / "model.json", {"model": MODEL, "revision": REVISION, "snapshot": model,
                                   "weights": weights, "precision": "float16"})
         index = path / "model.safetensors.index.json"
         if index.is_file() and set(load(index)["weight_map"].values()) - weights.keys():
             raise ValueError("Pinned checkpoint has missing safetensors shards")
-        if not run("environment"):
-            raise RuntimeError("Environment validation failed")
         for arm in ARMS:
             summary["arms"][arm] = {"flags": flags(arm)}
         summary["control_failed"] = not run("gate", "control")
+        if summary["control_failed"]:
+            raise RuntimeError("Stable control failed correctness validation")
+        run("diagnostics", "control")
+        if not run("reference"):
+            raise RuntimeError("Pinned reference dev evaluation failed")
+        current_hf = load(out / "hf-dev.json")["accuracy"]
+        accuracy_floor = round(max(0.48, current_hf) - ACCURACY_TOLERANCE, 3)
+        summary.update(dev_accuracy_floor=accuracy_floor, dev_hf_accuracy=current_hf)
+        screened = []
         for arm in ARMS:
-            if arm != "control":
-                run("gate", arm)
-        screened = [arm for arm in ARMS if summary["arms"][arm]["gate"]["status"] == "passed"
-                    and run("screen", arm)]
-        # Retain the control for full comparison even if its short screen failed.
+            if arm != "control" and not run("gate", arm):
+                continue
+            if run("screen", arm):
+                screened.append(arm)
         summary["screen_ranked"] = sorted(screened, key=lambda arm: screen_key(out, arm))
-        finalists = [arm for arm in summary["screen_ranked"] if arm != "control"][:2]
-        summary["finalists"] = ([] if summary["control_failed"] else ["control"]) + finalists
-        # The official HF baseline was 24/50 on the same dev set in competition M2.
-        # Recompute on this runtime when possible; keep the stronger of the two floors.
-        run("reference")
-        current_hf = load(out / "hf-dev.json")["accuracy"] if (out / "hf-dev.json").is_file() else None
-        accuracy_floor = round(max(0.48, current_hf or 0) - ACCURACY_TOLERANCE, 3)
-        summary["dev_accuracy_floor"] = accuracy_floor
-        summary["dev_hf_accuracy"] = current_hf
-        for arm in summary["finalists"]:
-            if run("full", arm):
+        finalists = [arm for arm in summary["screen_ranked"] if arm != "control"][:3]
+        summary["finalists"] = ["control", *finalists]
+
+        def evaluate(arm, suffix=""):
+            stage = "repro" if suffix else "full"
+            if run(stage, arm, suffix):
                 try:
-                    summary["full_results"].append(full_result(out, arm, accuracy_floor))
-                except (ValueError, OSError) as exc:
-                    summary["arms"][arm]["full"] = {"status": "failed", "error": str(exc)}
-                save("full")
-        summary["control_failed"] |= not any(r["arm"] == "control" for r in summary["full_results"])
-        save("full-ranking")
+                    return full_result(out, arm, accuracy_floor, suffix)
+                except (ValueError, KeyError, OSError, TypeError) as exc:
+                    summary["arms"][arm][stage + suffix].update(status="failed", error=str(exc))
+            return None
+
         for arm in summary["finalists"]:
-            row = next((r for r in summary["full_results"] if r["arm"] == arm), None)
-            if row is None or deadline - time.monotonic() < TIMEOUT["full"] + 2 * TIMEOUT["profile"]:
+            result = evaluate(arm)
+            if result:
+                summary["full_results"].append(result)
+            if arm == "control" and not result:
+                summary["control_failed"] = True
+                raise RuntimeError("Stable control full workload or evidence failed")
+            save("full-ranking")
+        select(summary)
+        for row in summary["ranked"]:
+            if not row["accuracy_pass"] or not row["ttft_pass"]:
                 continue
-            fresh, warm = row["phases"]["fresh"], row["phases"]["warm"]
-            borderline = abs(fresh["ttft_p99_s"] - TTFT_LIMIT) <= 0.12
-            variable = max(fresh["output_tok_s"], warm["output_tok_s"]) > (
-                1.35 * min(fresh["output_tok_s"], warm["output_tok_s"])
-            )
-            if not (borderline or variable):
-                continue
-            row["stable"] = False
-            if run("full", arm, "-repeat"):
-                try:
-                    repeat = full_result(out, arm, accuracy_floor, "-repeat")
-                except (ValueError, OSError) as exc:
-                    summary["arms"][arm]["full-repeat"] = {"status": "failed", "error": str(exc)}
-                else:
-                    summary["arms"][arm]["repeat_metrics"] = repeat
-                    row["accuracy_pass"] &= repeat["accuracy_pass"]
-                    row["ttft_pass"] &= repeat["ttft_pass"]
-                    row["stable"] = True
+            arm = row["arm"]
+            repeats = []
+            row["repeats"] = repeats
+            for index in range(REPRO_RUNS):
+                repeat = evaluate(arm, f"-{index + 1}")
+                if repeat:
+                    repeats.append(repeat)
+                if not repeat or not repeat["ttft_pass"] or not repeat["accuracy_pass"]:
+                    break
+            row["reproducible"] = (len(repeats) == REPRO_RUNS and all(
+                r["ttft_pass"] and r["accuracy_pass"] for r in repeats
+            ))
+            if row["reproducible"]:
+                row["repro_statistics"] = {}
+                for metric in ("output_tok_s", "ttft_p99_s", "accuracy", "peak_vram_mib"):
+                    values = [r["phases"]["fresh"][metric] for r in repeats]
+                    row["repro_statistics"][metric] = {
+                        "mean": mean(values), "median": median(values), "min": min(values),
+                        "max": max(values), "sample_stdev": stdev(values),
+                    }
+                row["median_repro_tok_s"] = row["repro_statistics"]["output_tok_s"]["median"]
+                row["median_above_668_1"] = row["median_repro_tok_s"] > PREVIOUS_TOK_S
+                if run("submission", arm):
+                    try:
+                        measured = verify_submission(base, out / arm)
+                    except (ValueError, OSError, TypeError, KeyError) as exc:
+                        summary["arms"][arm]["submission"].update(status="failed", error=str(exc))
+                        save("submission-validation")
+                        continue
+                    shutil.copyfile(out / arm / "submission.csv", out / "submission.csv")
+                    row["submission_verified"] = True
+                    summary["winning_configuration"] = {
+                        "arm": arm, "flags": row["flags"], "submission_tok_s": measured["output_tok_s"],
+                        "submission_above_668_1": measured["output_tok_s"] > PREVIOUS_TOK_S,
+                    }
+                    break
             save("repeat")
         select(summary)
-        best = next((r["arm"] for r in summary["ranked"] if r["arm"] != "control" and r.get("stable", True)
-                     and r["accuracy_pass"]), None)
-        for arm in ("control", best) if best else ("control",):
-            if any(r["arm"] == arm for r in summary["ranked"]):
-                run("profile", arm)
-        winner = next((r for r in summary["ranked"] if r["arm"] != "control"
-                       and r.get("stable", True) and r["accuracy_pass"] and r["ttft_pass"]), None)
-        if winner:
-            summary["winning_configuration"] = {"arm": winner["arm"], "flags": winner["flags"]}
-            run("submission", winner["arm"])
-        else:
+        winner = summary["recommendation"]
+        if not winner:
             summary["winning_configuration"] = None
-            summary["submission"] = {"status": "not_created", "reason":
-                                      "No optimized configuration passed measured TTFT and dev accuracy gates."}
-        summary["status"] = "complete" if summary["full_results"] else "incomplete"
+        for arm in dict.fromkeys(("control", winner)):
+            if arm and deadline - time.monotonic() > TIMEOUT["profile"] + 30:
+                run("profile", arm)
+        summary["status"] = "complete" if winner else "unqualified"
     except BaseException:
         summary.update(status="failed", diagnostic=traceback.format_exc())
         raise
@@ -568,7 +680,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--mirror", type=Path, help="Optional persistent results mirror")
-    parser.add_argument("--minutes", type=int, default=240)
+    parser.add_argument("--minutes", type=int, default=120)
     parser.add_argument("--stage", choices=TIMEOUT)
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--suffix", default="")

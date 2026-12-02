@@ -1,5 +1,7 @@
 # Resume MiniInfer
 
+The December dual-T4 sprint supersedes earlier validation plans. See the [measured baseline, candidate matrix and recovery instructions](reports/dual-t4-sprint.md).
+
 Local verification uses the existing virtual environment and tiny CPU
 checkpoints. The consolidated run checks FP16 on a single Colab Tesla T4 and
 reuses Qwen2.5-1.5B-Instruct revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`.

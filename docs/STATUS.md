@@ -1,5 +1,7 @@
 # MiniInfer v0.1.0 status · December 2, 2026
 
+The December dual-T4 sprint supersedes earlier validation plans. See the [measured baseline, candidate matrix and recovery instructions](reports/dual-t4-sprint.md).
+
 The release candidate is ready for the consolidated single-T4 Colab run. The
 package version remains `0.1.0.dev0` pending GPU qualification.
 
