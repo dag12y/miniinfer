@@ -1,6 +1,7 @@
 """Single-replica greedy generation, bounded admission and continuous batching."""
 
 import math
+import os
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, fields
@@ -100,6 +101,7 @@ class EngineConfig:
         return ModelOptions(
             fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp,
             compact_decode=self.compact_decode, awq=self.awq,
+            pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1",
         )
 
 

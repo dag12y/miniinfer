@@ -6,7 +6,30 @@ import torch
 from safetensors.torch import save_file
 
 import miniinfer.model as model_module
-from miniinfer.model import ModelConfig, QwenModel
+from miniinfer.model import ModelConfig, ModelOptions, QwenModel
+
+
+def test_padded_vocab_projection_matches_single_row_multistep_decode():
+    torch.manual_seed(31)
+    config = ModelConfig(97, 48, 96, 2, 6, 2, 64)
+    eager, padded = QwenModel(config).eval(), QwenModel(config, ModelOptions(pad_head=True)).eval()
+    for name, parameter in eager.named_parameters():
+        dict(padded.named_parameters())[name].data.copy_(parameter)
+    prompt = torch.tensor([[7, 11, 13]])
+    left, right = eager.allocate_cache(1, 32), padded.allocate_cache(1, 32)
+    row = torch.tensor([0])
+    eager(prompt, left, row, torch.tensor([0]), torch.tensor([3]))
+    padded(prompt, right, row, torch.tensor([0]), torch.tensor([3]))
+    for step, token in enumerate((19, 23, 29), start=3):
+        actuals = []
+        for model, cache in ((eager, left), (padded, right)):
+            logits = torch.empty(1, config.vocab_size)
+            output = torch.empty(1, dtype=torch.long)
+            model.decode_static(torch.tensor([token]), cache, row, torch.tensor([step]),
+                                step + 1, output, logits=logits)
+            actuals.append(logits)
+        torch.testing.assert_close(actuals[1], actuals[0], atol=1e-6, rtol=1e-5)
+        assert actuals[1].argmax(-1).tolist() == actuals[0].argmax(-1).tolist()
 
 
 @pytest.fixture

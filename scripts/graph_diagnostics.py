@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import traceback
 from pathlib import Path
@@ -274,7 +275,9 @@ def main():
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     report = {"status": "running", "checkpoint": str(args.model), "torch": torch.__version__,
-              "cuda": torch.version.cuda, "dtype": "float16", "checks": {}}
+              "cuda": torch.version.cuda, "dtype": "float16", "checks": {},
+              "bucketed_uniform_graphs": os.getenv("MINIINFER_GRAPH_BUCKETS") == "1",
+              "head_padding": os.getenv("MINIINFER_PAD_HEAD") == "1"}
 
     def save():
         tmp = args.out.with_suffix(args.out.suffix + ".tmp")
