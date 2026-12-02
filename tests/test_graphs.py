@@ -114,7 +114,7 @@ def test_graph_decode_matches_the_eager_forward(active, width, decode_kv):
     starts = lengths.tolist()
     for step in range(4):
         positions = [start + step for start in starts] + [0] * (rows - active)
-        slots = list(range(rows))
+        slots = list(range(active)) + [rows - 1] * (rows - active)
         expected = model(
             torch.tensor(tokens).unsqueeze(1),
             eager,
@@ -125,16 +125,16 @@ def test_graph_decode_matches_the_eager_forward(active, width, decode_kv):
         replay = graphs.decode(slots, positions, tokens + [0] * (rows - active))
         assert replay is not None
         torch.testing.assert_close(
-            graphs._graphs[width].logits[:active], expected, atol=1e-6, rtol=1e-5
+            graphs.last_logits[:active], expected, atol=1e-6, rtol=1e-5
         )
         assert replay[:active].tolist() == expected.argmax(-1).tolist()
         tokens = replay[:active].tolist()
 
     assert graphs.replays == 4
-    assert graphs.captures == 1
+    assert graphs.captures == (4 if active == 1 else 1)
     torch.testing.assert_close(graphed.keys[:, :active], eager.keys[:, :active], atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(graphed.values[:, :active], eager.values[:, :active], atol=1e-6, rtol=1e-5)
-    # Each padding row has its own write address in the scratch slot.
+    # Inactive rows never enter the graph.
     assert torch.count_nonzero(graphed.keys[:, rows - 1, :, :active]) == 0
     assert torch.count_nonzero(eager.keys[:, rows - 1]) == 0
 
@@ -158,7 +158,7 @@ def test_graph_padding_never_touches_a_live_slot():
     graphs.decode([0, 3, 3, 3], [3, 0, 0, 0], [19, 0, 0, 0])
     assert not torch.equal(cache.keys[:, 0, :, 3], live[:, 0, :, 3])
     assert torch.equal(cache.keys[:, 1:3], live[:, 1:3])
-    assert torch.count_nonzero(cache.keys[:, 3, :, 1:]) > 0
+    assert torch.count_nonzero(cache.keys[:, 3]) == 0
     assert graphs.fallbacks == 0
 
 
@@ -253,7 +253,7 @@ def test_graph_decode_works_with_fused_projections(decode_kv, options):
         replay = graphs.decode(
             [0, 1, 2, 4, 4], [position] * 3 + [0, 0], next_tokens.tolist() + [0, 0]
         )
-        torch.testing.assert_close(graphs._graphs[32].logits[:3], expected, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(graphs.last_logits[:3], expected, atol=1e-6, rtol=1e-5)
         assert replay[:3].tolist() == expected.argmax(-1).tolist()
         next_tokens = replay[:3].clone()
 
@@ -293,9 +293,8 @@ def test_engine_graph_serving_matches_eager(device, decode_kv, options):
     assert actual == expected
     assert eager["model_calls"] == graphed["model_calls"]
     assert graphed["single_token_graph_steps"] > 0
-    assert graphed["single_token_gather_steps"] == 0
-    assert graphed["single_token_view_steps"] == 0
-    assert graphed["graph_fallback_steps"] == 0
+    assert (graphed["single_token_gather_steps"] + graphed["single_token_view_steps"]
+            == graphed["graph_fallback_steps"])
     assert graphed["graph_captures"] >= 1
     assert graphed["graph_backend"] == ("cuda" if device == "cuda" else "eager")
 
@@ -328,3 +327,91 @@ def test_engine_requires_matching_projection_options():
     with pytest.raises(ValueError, match="projections"):
         Engine(model, EngineConfig(max_context=32))
     Engine(model, EngineConfig(max_context=32, fused_qkv=True))
+
+
+@pytest.mark.parametrize("slots,positions", [
+    ([0, 0, 4, 4, 4], [0] * 5),  # row one would write another request
+    ([0, 1, 4, 3, 4], [2] * 5),  # multiple KV slices
+    ([4] * 5, [0] * 5),
+    ([0, 4, 4, 4, 4], [-1, 0, 0, 0, 0]),
+])
+def test_graph_fallback_preserves_every_cache_cell(slots, positions):
+    model = QwenModel(_tiny()).eval()
+    cache = model.allocate_cache(5, 16)
+    cache.keys.fill_(3)
+    cache.values.fill_(5)
+    graphs = DecodeGraphs(model, cache, 4)
+    assert graphs.decode(slots, positions, [3] * 5) is None
+    assert (cache.keys == 3).all() and (cache.values == 5).all()
+    assert not graphs.captures
+
+
+def test_compact_replay_only_writes_live_append_cells_and_reuses_shapes():
+    torch.manual_seed(12)
+    model = QwenModel(_tiny()).eval()
+    cache = model.allocate_cache(6, 32)
+    cache.keys.fill_(0.375)
+    cache.values.fill_(-0.5)
+    eager = model.allocate_cache(6, 32, decode_kv="view")
+    eager.keys.copy_(cache.keys)
+    eager.values.copy_(cache.values)
+    graphs = DecodeGraphs(model, cache, 5, width_buckets=(16, 32), keep_logits=True)
+    # A strided physical slice, a shape change, then reuse after a slot reset.
+    for slots, pos, ids in [([1, 3], [7, 3], [9, 11]), ([0, 1], [4, 5], [2, 3]),
+                            ([1, 3], [0, 4], [12, 8]), ([1, 3], [1, 5], [3, 6])]:
+        active, offsets, tokens = [5] * 6, [0] * 6, [0] * 6
+        for slot, position, token in zip(slots, pos, ids, strict=True):
+            active[slot], offsets[slot], tokens[slot] = slot, position, token
+        out = graphs.decode(active, offsets, tokens)
+        expected = model(torch.tensor(ids)[:, None], eager, torch.tensor(slots), torch.tensor(pos),
+                         torch.ones(len(slots), dtype=torch.long))
+        assert out[slots].tolist() == expected.argmax(-1).tolist()
+        torch.testing.assert_close(graphs.last_logits[slots], expected)
+        torch.testing.assert_close(cache.keys, eager.keys)
+        torch.testing.assert_close(cache.values, eager.values)
+    assert graphs.captures == 2 and graphs.replays == 4
+
+
+def test_mixed_batches_can_reclaim_uniform_warmup_capacity():
+    model = QwenModel(_tiny()).eval()
+    cache = model.allocate_cache(3, 24)
+    graph = DecodeGraphs(model, cache, 2, width_buckets=(16,), max_graphs=1)
+    assert graph.decode([0, 2, 2], [4, 0, 0], [4, 0, 0]) is not None
+    for pos in (5, 6, 7):
+        assert graph.decode([0, 1, 2], [pos, pos - 1, 0], [8, 4, 0]) is not None
+    assert graph.metrics()["graph_evictions"] == 1
+    assert graph.captures == 2 and graph.replays == 4
+
+
+def test_diagnostics_report_first_layer_and_teacher_forced_token():
+    from scripts.graph_diagnostics import compare
+
+    a = (torch.tensor([[7., 3., 6.]]), torch.zeros(3, 1, 2, 4), torch.zeros(3, 1, 2, 4))
+    b = tuple(t.clone() for t in a)
+    b[0][0, 2] = 9
+    b[2][1].fill_(0.125)
+    b[1][2].fill_(0.25)
+    diff = compare([a, a], [a, b])
+    assert diff["first_changed_tensor"] == {
+        "step": 1, "tensor": "values", "layer": 1, "layer_max_abs_delta": 0.125,
+        "logits_max_abs_delta": 3.0,
+    }
+    mismatch = diff["first_token_mismatch"]
+    assert mismatch["step"] == 1 and mismatch["row"] == 0
+    assert mismatch["left"]["top2_tokens"] == [0, 2] and mismatch["left"]["margin"] == 1.0
+    assert mismatch["right"]["top2_tokens"] == [2, 0] and mismatch["right"]["margin"] == 2.0
+
+
+def test_graph_diagnostic_ragged_replays_and_uniform_fallback_on_cpu():
+    from scripts.graph_diagnostics import cache_safety, parity
+
+    torch.manual_seed(198)
+    model = QwenModel(_tiny()).eval()
+    prompts = [[3, 4, 5, 9, 13, 12, 11, 8, 7, 4], [2, 4, 5]]
+    for uniform in (False, True):
+        result = parity(model, prompts, uniform=uniform, steps=10, max_graphs=8)
+        assert result["passed"], result
+        graph_metrics = result["graph_metrics"]["capture"]
+        assert graph_metrics["graph_fallback_steps"] == (2 if uniform else 0)
+        assert graph_metrics["case_replays"] == (8 if uniform else 10)
+    assert cache_safety(model)["passed"]

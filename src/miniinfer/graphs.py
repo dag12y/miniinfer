@@ -1,26 +1,13 @@
-"""CUDA graph capture and replay for single-token decode.
+# SPDX-License-Identifier: Apache-2.0
+"""CUDA graph replay over a basic KV slice containing exactly the live rows."""
 
-Why the batch axis is fixed
----------------------------
-``scaled_dot_product_attention`` aligns the query batch axis with the key
-batch axis, so a captured decode graph can only read ``keys[start:stop]`` as a
-basic slice. Selecting the live rows of a fragmented cache with
-``index_select`` would reintroduce the per-layer key/value gather that the O1
-milestone removed, and it would cost more bandwidth than it saves: at a 1536
-position window one gather is about three times the traffic of the direct
-slice.
-
-A graph therefore keeps the whole slot axis as its batch: row ``i`` always
-reads and writes cache slot ``i``. Inactive rows write to distinct positions in one reserved scratch slot.
-Their outputs are discarded and they cannot corrupt a live request. That is how a single graph
-serves any number of active requests, from one to the configured batch size,
-without one capture per batch size.
-
-Bucketing the attended prefix length is still needed because the attention
-width appears in tensor shapes. Widths are captured lazily and capped.
-"""
+import time
+from collections import Counter
+from dataclasses import dataclass
 
 import torch
+
+from .model import KVCache
 
 DEFAULT_WIDTH_BUCKETS = (
     128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048,
@@ -38,32 +25,71 @@ def width_bucket(width: int, buckets, limit: int) -> int | None:
     return limit
 
 
+@dataclass(frozen=True)
+class _Layout:
+    start: int
+    step: int
+    count: int
+    width: int
+    unmasked: bool
+
+    @property
+    def physical(self) -> slice:
+        return slice(self.start, self.start + self.step * self.count, self.step)
+
+
 class _Shape:
-    """Stable buffers and the captured (or eager) body for one padded width."""
-
-    def __init__(self, rows: int, width: int, device: torch.device, dtype, vocab: int, keep_logits: bool):
-        self.rows = rows
-        self.width = width
-        self.device = device
-        self.tokens = torch.zeros(rows, dtype=torch.long, device=device)
-        self.slots = torch.zeros(rows, dtype=torch.long, device=device)
-        self.positions = torch.zeros(rows, dtype=torch.long, device=device)
-        self.out = torch.zeros(rows, dtype=torch.long, device=device)
-        self.logits = torch.zeros(rows, vocab, dtype=dtype, device=device) if keep_logits else None
-        self.body = None
+    def __init__(self, model, cache, layout, out, logits):
+        self.model = model
+        self.layout = layout
+        physical = layout.physical
+        self.cache = KVCache(cache.keys[:, physical], cache.values[:, physical])
+        self.slots = torch.arange(layout.count, device=model.device)
+        self.metadata = torch.empty((2, layout.count), dtype=torch.long, device=model.device)
+        self.host = torch.empty_like(self.metadata, device="cpu", pin_memory=model.device.type == "cuda")
+        self.copied = torch.cuda.Event() if model.device.type == "cuda" else None
+        self.out = out[physical]
+        self.logits = logits[physical] if logits is not None else None
         self.graph = None
-        pinned = device.type == "cuda"
-        self._host = {
-            name: torch.empty(rows, dtype=torch.long, pin_memory=pinned)
-            for name in ("tokens", "slots", "positions")
-        }
 
-    def upload(self, name: str, values) -> None:
-        host = self._host[name]
-        host.copy_(torch.as_tensor(list(values), dtype=torch.long))
-        getattr(self, name).copy_(host, non_blocking=True)
+    def upload(self, tokens, positions):
+        # A second call may arrive while DMA is reading this same pinned storage.
+        if self.copied is not None:
+            self.copied.synchronize()
+        physical = self.layout.physical
+        self.host.copy_(torch.tensor([tokens[physical], positions[physical]], dtype=torch.long))
+        self.metadata.copy_(self.host, non_blocking=True)
+        if self.copied is not None:
+            self.copied.record(torch.cuda.current_stream(self.model.device))
 
-    def replay(self) -> None:
+    def body(self):
+        self.model.decode_static(
+            self.metadata[0], self.cache, self.slots, self.metadata[1], self.layout.width,
+            self.out, logits=self.logits, check=False, unmasked=self.layout.unmasked,
+        )
+
+    def capture(self):
+        # Replica-local execution is serialized on the caller stream. Warm up
+        # with real inputs: each pass overwrites exactly the current append
+        # cell, which eager fallback also overwrites before reading it.
+        device = self.model.device
+        with torch.cuda.device(device):
+            caller = torch.cuda.current_stream(device)
+            side = torch.cuda.Stream(device=device)
+            side.wait_stream(caller)
+            try:
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        self.body()
+                side.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    self.body()
+                self.graph = graph
+            finally:
+                caller.wait_stream(side)
+
+    def replay(self):
         if self.graph is None:
             self.body()
         else:
@@ -71,17 +97,17 @@ class _Shape:
 
 
 class DecodeGraphs:
-    """Lazily captured decode graphs with an eager fallback and bounded cache."""
+    """Capture at the eager projection batch size, with bounded eager fallback.
+
+    Inputs and outputs use physical slot order. Only live output rows are valid.
+    One arithmetic progression of slots maps to a strided basic KV slice and
+    supports replay without gathering KV. Each captured slice owns its shape
+    and physical address. The engine runs one caller stream per replica.
+    """
 
     def __init__(
-        self,
-        model,
-        cache,
-        pad_slot: int,
-        width_buckets=DEFAULT_WIDTH_BUCKETS,
-        max_graphs: int = 16,
-        keep_logits: bool = False,
-        backend: str | None = None,
+        self, model, cache, pad_slot: int, width_buckets=DEFAULT_WIDTH_BUCKETS,
+        max_graphs: int = 16, keep_logits: bool = False, backend: str | None = None,
     ):
         self.model = model
         self.cache = cache
@@ -93,7 +119,6 @@ class DecodeGraphs:
         if not self.width_buckets or self.width_buckets[0] < 1:
             raise ValueError("Decode graph width buckets must be positive")
         self.max_graphs = max(1, max_graphs)
-        self.keep_logits = keep_logits
         if backend is None:
             backend = "cuda" if model.device.type == "cuda" else "eager"
         if backend not in ("cuda", "eager"):
@@ -103,11 +128,16 @@ class DecodeGraphs:
         self.backend = backend
         self.captures = 0
         self.capture_s = 0.0
+        self.evictions = 0
         self.replays = 0
         self.fallbacks = 0
+        self.reasons = Counter()
         self.failed = None
         self.last_logits = None
-        self._graphs: dict[int, _Shape] = {}
+        self._out = torch.zeros(self.rows, dtype=torch.long, device=model.device)
+        self._logits = (torch.zeros(self.rows, model.config.vocab_size, dtype=model.dtype, device=model.device)
+                        if keep_logits else None)
+        self._graphs: dict[_Layout, _Shape] = {}
 
     @property
     def enabled(self) -> bool:
@@ -115,114 +145,76 @@ class DecodeGraphs:
 
     @property
     def limit(self) -> int:
-        return min(
-            self.width_buckets[-1],
-            self.cache.keys.shape[3],
-            self.model.config.max_position_embeddings,
-        )
+        return min(self.width_buckets[-1], self.cache.keys.shape[3], self.model.config.max_position_embeddings)
 
     def plan(self, width: int) -> int | None:
-        return width_bucket(max(width, self.rows), self.width_buckets, self.limit)
+        return width_bucket(width, self.width_buckets, self.limit)
+
+    def _fallback(self, reason):
+        self.fallbacks += 1
+        self.reasons[reason] += 1
+        self.last_logits = None
+        return None
 
     def decode(self, slots, positions, tokens):
-        """Replay one decode step, returning one next token per cache slot.
-
-        ``slots[i]`` is where row ``i`` writes; use ``pad_slot`` for rows that
-        must not touch a live request. Inactive rows need a position and a
-        token as well, but only their write target and mask matter.
-        """
-        rows = len(tokens)
-        if rows != self.rows or len(slots) != rows or len(positions) != rows:
-            self.fallbacks += 1
-            return None
         if not self.enabled:
-            self.fallbacks += 1
-            return None
-        positions = [i if slot == self.pad_slot else pos
-                     for i, (slot, pos) in enumerate(zip(slots, positions, strict=True))]
-        width = self.plan(max(positions) + 1)
-        if width is None:
-            self.fallbacks += 1
-            return None
-        entry = self._graphs.get(width)
+            return self._fallback("disabled")
+        if any(len(seq) != self.rows for seq in (slots, positions, tokens)):
+            return self._fallback("row_count")
+        live = [i for i, slot in enumerate(slots) if slot != self.pad_slot]
+        if not live or any(i != slots[i] or positions[i] < 0 for i in live):
+            return self._fallback("invalid_rows")
+        step = live[1] - live[0] if len(live) > 1 else 1
+        if live != list(range(live[0], live[-1] + 1, step)):
+            return self._fallback("fragmented")
+        offsets = [positions[i] for i in live]
+        exact = max(offsets) + 1
+        bucket = self.plan(exact)
+        if bucket is None:
+            return self._fallback("width")
+        # Eager SDPA omits its mask for uniform offsets. Match its width and
+        # dispatch, including singleton batches. Mixed offsets use a bool mask.
+        unmasked = min(offsets) == exact - 1
+        layout = _Layout(live[0], step, len(live), exact if unmasked else bucket, unmasked)
+        entry = self._graphs.get(layout)
         if entry is None:
             if len(self._graphs) >= self.max_graphs:
-                self.fallbacks += 1
-                return None
+                # Singleton warmups can fill every entry with a different
+                # exact width before the steady mixed-length batch arrives.
+                victim = next((key for key in self._graphs if key.unmasked), None)
+                if layout.unmasked or victim is None:
+                    return self._fallback("shape_limit")
+                if self.backend == "cuda":
+                    torch.cuda.synchronize(self.model.device)
+                del self._graphs[victim]
+                self.evictions += 1
             try:
-                entry = self._capture(width)
-            except torch.cuda.OutOfMemoryError as exc:
+                entry = _Shape(self.model, self.cache, layout, self._out, self._logits)
+                entry.upload(tokens, positions)
+                if self.backend == "cuda":
+                    start = time.perf_counter()
+                    entry.capture()
+                    self.capture_s += time.perf_counter() - start
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                if self.backend != "cuda":
+                    raise
                 self.failed = f"{type(exc).__name__}: {exc}"
-                entry = None
-            if entry is None:
-                self.fallbacks += 1
-                return None
-        entry.upload("tokens", tokens)
-        entry.upload("slots", slots)
-        entry.upload("positions", positions)
+                # A peer might already have captured collectives. Local eager
+                # recovery would issue a different sequence on this rank.
+                if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    raise RuntimeError("Distributed decode graph capture failed") from exc
+                return self._fallback("capture_failed")
+            self._graphs[layout] = entry
+            self.captures += 1
+        else:
+            entry.upload(tokens, positions)
         entry.replay()
         self.replays += 1
-        self.last_logits = entry.logits
-        return entry.out
-
-    def _capture(self, width: int):
-        entry = _Shape(
-            self.rows, width, self.model.device, self.model.dtype, self.model.config.vocab_size,
-            self.keep_logits,
-        )
-        # Warmup and capture must not write to a live request's cache.
-        entry.slots.fill_(self.pad_slot)
-        entry.positions.copy_(torch.arange(self.rows, device=self.model.device))
-        entry.tokens.zero_()
-
-        cache = self.cache
-        model = self.model
-
-        def body():
-            # The caller already pointed inactive rows at the scratch slot.
-            # Validation is skipped because reading positions back to the host
-            # would synchronize, and a stream cannot be captured while it syncs.
-            model.decode_static(
-                entry.tokens,
-                cache,
-                entry.slots,
-                entry.positions,
-                width,
-                entry.out,
-                logits=entry.logits,
-                check=False,
-            )
-
-        if self.backend == "eager":
-            entry.body = body
-        else:
-            try:
-                torch.cuda.synchronize()
-                side = torch.cuda.Stream()
-                side.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(side):
-                    for _ in range(2):
-                        body()
-                torch.cuda.current_stream().wait_stream(side)
-                torch.cuda.synchronize()
-                started = torch.cuda.Event(enable_timing=True)
-                finished = torch.cuda.Event(enable_timing=True)
-                graph = torch.cuda.CUDAGraph()
-                started.record()
-                with torch.cuda.graph(graph):
-                    body()
-                finished.record()
-                finished.synchronize()
-                entry.graph = graph
-                self.capture_s += started.elapsed_time(finished) / 1000.0
-            except Exception as exc:  # pragma: no cover - depends on the CUDA runtime
-                self.failed = f"{type(exc).__name__}: {exc}"
-                return None
-        self._graphs[width] = entry
-        self.captures += 1
-        return entry
+        self.last_logits = self._logits
+        return self._out
 
     def metrics(self) -> dict:
+        widths = sorted({layout.width for layout in self._graphs})
         return {
             "graph_backend": self.backend,
             "graph_enabled": self.enabled,
@@ -232,8 +224,10 @@ class DecodeGraphs:
             "graph_capture_s": round(self.capture_s, 4),
             "graph_replay_steps": self.replays,
             "graph_fallback_steps": self.fallbacks,
-            "graph_cached_widths": len(self._graphs),
-            "graph_evictions": 0,
+            "graph_fallback_reasons": dict(self.reasons),
+            "graph_cached_widths": len(widths),
+            "graph_cached_shapes": len(self._graphs),
+            "graph_evictions": self.evictions,
             "graph_hit_rate": self.replays / max(1, self.replays + self.fallbacks),
-            "graph_widths": list(self._graphs),
+            "graph_widths": widths,
         }

@@ -83,11 +83,18 @@ def test_o2_graph_replay_matches_eager_forward():
         )
         replay = graphs.decode(rows, [position] * live + [0] * (SLOTS - live),
                                tokens + [0] * (SLOTS - live))
-        assert replay is not None, graphs.failed
-        actual = graphs.last_logits[:live]
+        if replay is None:
+            assert graphs.failed is None
+            actual = model(
+                torch.tensor(tokens, device="cuda")[:, None], graphed, torch.arange(live),
+                torch.full((live,), position), torch.ones(live, dtype=torch.long),
+            )
+            picked = actual.argmax(-1).tolist()
+        else:
+            actual = graphs.last_logits[:live]
+            picked = replay[:live].tolist()
         delta = (actual - expected).abs().max().item()
         worst_logit = max(worst_logit, delta)
-        picked = replay[:live].tolist()
         expected_tokens = expected.argmax(-1).tolist()
         if picked != expected_tokens:
             mismatches.append({"step": step, "graph": picked, "eager": expected_tokens,
@@ -95,7 +102,7 @@ def test_o2_graph_replay_matches_eager_forward():
         tokens = picked
 
     assert graphs.captures >= 1
-    assert graphs.fallbacks == 0, graphs.failed
+    assert graphs.replays >= 1 and graphs.replays + graphs.fallbacks == STEPS, graphs.metrics()
     keys_delta = (graphed.keys[:, :live].float() - eager.keys[:, :live].float()).abs().max().item()
     values_delta = (graphed.values[:, :live].float() - eager.values[:, :live].float()).abs().max().item()
     payload = {
@@ -104,8 +111,9 @@ def test_o2_graph_replay_matches_eager_forward():
         "live_rows": live,
         "slots": SLOTS,
         "captures": graphs.captures,
-        "cached_widths": sorted(graphs._graphs),
+        "cached_widths": graphs.metrics()["graph_widths"],
         "fallbacks": graphs.fallbacks,
+        "replays": graphs.replays,
         "worst_max_abs_logit_delta": worst_logit,
         "cache_keys_max_abs_delta": keys_delta,
         "cache_values_max_abs_delta": values_delta,

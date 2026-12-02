@@ -9,7 +9,6 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from miniinfer.graphs import DecodeGraphs
 from miniinfer.model import ModelOptions, QwenModel
 
 
@@ -131,93 +130,7 @@ def attention_norm(model):
     return rows
 
 
-def graph_probe(model):
-    lengths = [31, 29, 1055, 35, 33]
-    live, capacity = len(lengths), max(lengths) + 26
-    device = model.device
-    source = model.allocate_cache(live, capacity, decode_kv="view")
-    prompts = torch.arange(live * max(lengths), device=device).reshape(live, -1)
-    logits = model(
-        prompts, source, torch.arange(live), torch.zeros(live, dtype=torch.long), torch.tensor(lengths)
-    )
-    first = logits.argmax(-1).tolist()
-    records = {}
-    forced = []
-    for name, rows, bucket, backend in [
-        ("eager_gather", 5, False, "gather"),
-        ("eager_view", 5, False, "view"),
-        ("static_exact", 5, False, "static"),
-        ("static_padded", 9, False, "static"),
-        ("static_bucket", 9, True, "static"),
-        ("capture_bucket", 9, True, "cuda"),
-    ]:
-        cache = model.allocate_cache(rows, capacity, decode_kv="gather" if backend == "gather" else "view")
-        cache.keys[:, :live].copy_(source.keys)
-        cache.values[:, :live].copy_(source.values)
-        slots = list(range(live)) + [rows - 1] * (rows - live)
-        graph = (
-            DecodeGraphs(model, cache, rows - 1, width_buckets=(capacity,), keep_logits=True)
-            if backend == "cuda"
-            else None
-        )
-        steps = []
-        for step in range(24):
-            ids = (forced[step - 1] if step else first) + [0] * (rows - live)
-            positions = [n + step for n in lengths] + list(range(live, rows))
-            width = capacity if bucket else max(positions) + 1
-            tokens = torch.tensor(ids, device=device)
-            if backend in {"view", "gather"}:
-                scores = model(
-                    tokens[:, None],
-                    cache,
-                    torch.arange(live),
-                    torch.tensor(positions),
-                    torch.ones(live, dtype=torch.long),
-                )
-            elif graph is None:
-                scores = torch.empty(rows, model.config.vocab_size, device=device, dtype=model.dtype)
-                model.decode_static(
-                    tokens,
-                    cache,
-                    torch.tensor(slots, device=device),
-                    torch.tensor(positions, device=device),
-                    width,
-                    torch.empty(rows, dtype=torch.long, device=device),
-                    logits=scores,
-                )
-            else:
-                if graph.decode(slots, positions, ids) is None:
-                    raise RuntimeError(graph.failed or "graph fallback")
-                scores = graph.last_logits
-            if name == "eager_gather":
-                forced.append(scores.argmax(-1).tolist())
-            steps.append(
-                (
-                    scores[:live].cpu(),
-                    cache.keys[:, range(live), :, positions[:live]].cpu(),
-                    cache.values[:, range(live), :, positions[:live]].cpu(),
-                )
-            )
-        records[name] = steps
-    comparisons = {}
-    for a, b in zip(records, list(records)[1:]):
-        diffs = []
-        for left, right in zip(records[a], records[b], strict=True):
-            delta, keys, values = [(x.float() - y.float()).abs() for x, y in zip(left, right, strict=True)]
-            diffs.append(
-                dict(
-                    logits=delta.max().item(),
-                    left_top1=left[0].argmax(-1).tolist(),
-                    right_top1=right[0].argmax(-1).tolist(),
-                    keys_by_layer=keys.movedim(1, 0).flatten(1).amax(1).tolist(),
-                    values_by_layer=values.movedim(1, 0).flatten(1).amax(1).tolist(),
-                )
-            )
-        comparisons[f"{a}_vs_{b}"] = diffs
-    return comparisons
-
-
-def first_divergence(model, path):
+def first_divergence(model, path, divergence_path):
     import bench
     from transformers import AutoModelForCausalLM
 
@@ -233,7 +146,13 @@ def first_divergence(model, path):
     tokenizer = load_tokenizer(path)
     eos = stop_ids(path, tokenizer)
     with (bench.find_data_dir() / "dev.csv").open() as handle:
-        questions = list(csv.DictReader(handle))[:3]
+        questions = list(csv.DictReader(handle))
+    batched = {}
+    if divergence_path.is_file():
+        batched = {r["id"]: r["hf_first_divergence"] for r in json.loads(divergence_path.read_text())
+                   if r["hf_first_divergence"]}
+        questions.sort(key=lambda r: batched.get(r["id"], {}).get("index", 10_000))
+    questions = questions[:3]
     results = []
     for row in questions:
         messages = [{"role": "user", "content": row["question"] + "\n\n" + bench.EVAL_INSTRUCTION}]
@@ -267,7 +186,7 @@ def first_divergence(model, path):
                 break
             position += ids.numel()
             ids = torch.tensor([[token]], device=model.device)
-        results.append(dict(id=row["id"], prompt_ids=prompt, steps=trace))
+        results.append(dict(id=row["id"], prompt_ids=prompt, steps=trace, batched_first=batched.get(row["id"])))
     return results
 
 
@@ -283,8 +202,11 @@ def main():
         ("gemm", microbench),
         ("linear_calls", projection_trace),
         ("attention_norm", attention_norm),
-        ("dev_divergence", lambda m: first_divergence(m, args.model_dir)),
-        ("graph", graph_probe),
+        ("dev_divergence", lambda _: first_divergence(
+            QwenModel.from_pretrained(args.model_dir, "cuda", torch.float16,
+                                      ModelOptions(fused_norm=True, fused_mlp=True, fused_qkv=True)),
+            args.model_dir, args.output.parent / "full/dev-fresh-divergence.json")),
+
     ]:
         (args.output / f"{name}.json").write_text(json.dumps(probe(model), indent=2))
 

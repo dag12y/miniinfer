@@ -1,6 +1,7 @@
 """Offline full-model timing and optional CUDA operator trace on synthetic token IDs."""
 import argparse
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -25,13 +26,28 @@ def main():
     p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
     p.add_argument("--fused-mlp", action="store_true")
     p.add_argument("--prefill-chunk-size", type=int)
+    p.add_argument("--cublaslt", action="store_true")
+    p.add_argument("--awq", action="store_true")
+    p.add_argument("--tp2", action="store_true")
+    p.add_argument("--work-aware", action="store_true")
     p.add_argument("--trace", action="store_true", help="Record a separate decode operator trace")
     args = p.parse_args()
     if min(args.batches) < 1 or args.prompt_length < 1 or args.tokens < 2:
         p.error("Positive batch sizes, prompt length and at least two output tokens are required")
     if not torch.cuda.is_available():
         p.error("CUDA is required for performance measurements")
+    device = "cuda:0"
+    if args.tp2:
+        import torch.distributed as dist
+
+        rank = int(os.environ["LOCAL_RANK"])
+        device = f"cuda:{rank}"
+        torch.cuda.set_device(device)
+        dist.init_process_group("nccl", device_id=torch.device(device), rank=rank, world_size=2,
+                                init_method=os.environ["MINIINFER_DIST_INIT"])
+        args.output = args.output / f"rank{rank}"
     config = EngineConfig(
+        tp2=args.tp2,
         max_batch_size=max(args.batches),
         prefix_capacity=0,
         decode_kv=args.decode_kv,
@@ -42,9 +58,9 @@ def main():
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
-        compact_decode=args.compact_decode,
+        compact_decode=args.compact_decode, awq=args.awq, work_aware=args.work_aware, cublaslt=args.cublaslt,
     )
-    engine = Engine.from_pretrained(args.model_dir, "cuda:0", config)
+    engine = Engine.from_pretrained(args.model_dir, device, config)
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"workload": "synthetic offline, zero prefix cache", "model_dir": args.model_dir,
               "decode_kv": args.decode_kv, "environment": hardware_info(), "prompt_length": args.prompt_length,
@@ -104,6 +120,9 @@ def main():
                 engine.step()
         profile.export_chrome_trace(str(args.output / "decode-trace.json"))
         (args.output / "operators.txt").write_text(profile.key_averages().table(sort_by="self_cuda_time_total"))
+
+    if args.tp2:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

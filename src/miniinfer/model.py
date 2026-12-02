@@ -9,6 +9,7 @@ from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .awq import AWQLinear, validate_awq_config
 from .paged import PagedBatch, PagedKV
 
 _MAX_MASKED_ATTENTION_SCORES = 16 * 1024 * 1024
@@ -52,7 +53,7 @@ class ModelConfig:
         return self.hidden_size // self.num_attention_heads
 
     @classmethod
-    def from_pretrained(cls, path: str | Path) -> "ModelConfig":
+    def from_pretrained(cls, path: str | Path, *, awq: bool = False) -> "ModelConfig":
         data = json.loads((Path(path) / "config.json").read_text(encoding="utf-8"))
         if data.get("model_type") != "qwen2":
             raise ValueError("The checkpoint must use the Qwen2 architecture")
@@ -67,7 +68,9 @@ class ModelConfig:
             data["rope_theta"] = rope["rope_theta"]
         if data.get("use_sliding_window") or set(data.get("layer_types") or []) - {"full_attention"}:
             raise ValueError("The checkpoint must use full attention")
-        if data.get("quantization_config"):
+        if awq:
+            validate_awq_config(data.get("quantization_config"))
+        elif data.get("quantization_config"):
             raise ValueError("Quantized checkpoints are unsupported")
         data.setdefault("num_key_value_heads", data["num_attention_heads"])
         config = cls(**{field.name: data[field.name] for field in fields(cls) if field.name in data})
@@ -84,6 +87,7 @@ class ModelOptions:
     fused_qkv: bool = False
     fused_mlp: bool = False
     compact_decode: bool = False
+    awq: bool = False
 
 
 @dataclass
@@ -154,8 +158,9 @@ def _apply_rope(states: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
 
 
 class _Attention(nn.Module):
-    def __init__(self, config: ModelConfig, fused_qkv: bool = False):
+    def __init__(self, config: ModelConfig, fused_qkv: bool = False, awq: bool = False):
         super().__init__()
+        linear = AWQLinear if awq else nn.Linear
         self.head_dim = config.head_dim
         self.groups = config.num_attention_heads // config.num_key_value_heads
         self.query_width = config.num_attention_heads * self.head_dim
@@ -164,7 +169,7 @@ class _Attention(nn.Module):
         if fused_qkv:
             # One packed projection keeps the checkpoint layout: query rows first,
             # then key, then value. Loading writes each source tensor into its slice.
-            self.qkv_proj = nn.Linear(
+            self.qkv_proj = linear(
                 config.hidden_size, self.query_width + 2 * self.kv_width, bias=True
             )
             stop = self.query_width + self.kv_width
@@ -177,11 +182,11 @@ class _Attention(nn.Module):
                 "v_proj.bias": ("qkv_proj.bias", stop, stop + self.kv_width),
             }
         else:
-            self.q_proj = nn.Linear(config.hidden_size, self.query_width, bias=True)
-            self.k_proj = nn.Linear(config.hidden_size, self.kv_width, bias=True)
-            self.v_proj = nn.Linear(config.hidden_size, self.kv_width, bias=True)
+            self.q_proj = linear(config.hidden_size, self.query_width, bias=True)
+            self.k_proj = linear(config.hidden_size, self.kv_width, bias=True)
+            self.v_proj = linear(config.hidden_size, self.kv_width, bias=True)
             self._weight_map = {}
-        self.o_proj = nn.Linear(self.query_width, config.hidden_size, bias=False)
+        self.o_proj = linear(self.query_width, config.hidden_size, bias=False)
 
     def project(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         if self.fused_qkv:
@@ -297,12 +302,13 @@ class _Attention(nn.Module):
 
 
 class _MLP(nn.Module):
-    def __init__(self, config: ModelConfig, fused: bool = False):
+    def __init__(self, config: ModelConfig, fused: bool = False, awq: bool = False):
         super().__init__()
+        linear = AWQLinear if awq else nn.Linear
         self.intermediate_size = config.intermediate_size
         self.fused = fused
         if fused:
-            self.gate_up_proj = nn.Linear(
+            self.gate_up_proj = linear(
                 config.hidden_size, 2 * config.intermediate_size, bias=False
             )
             self._weight_map = {
@@ -314,10 +320,10 @@ class _MLP(nn.Module):
                 ),
             }
         else:
-            self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-            self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+            self.gate_proj = linear(config.hidden_size, config.intermediate_size, bias=False)
+            self.up_proj = linear(config.hidden_size, config.intermediate_size, bias=False)
             self._weight_map = {}
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.down_proj = linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, hidden: Tensor) -> Tensor:
         if self.fused:
@@ -329,8 +335,8 @@ class _MLP(nn.Module):
 class _DecoderLayer(nn.Module):
     def __init__(self, config: ModelConfig, options: ModelOptions):
         super().__init__()
-        self.self_attn = _Attention(config, options.fused_qkv)
-        self.mlp = _MLP(config, options.fused_mlp)
+        self.self_attn = _Attention(config, options.fused_qkv, options.awq)
+        self.mlp = _MLP(config, options.fused_mlp, options.awq)
         self.input_layernorm = _RMSNorm(config, options.fused_norm)
         self.post_attention_layernorm = _RMSNorm(config, options.fused_norm)
         self._weight_map = {}
@@ -413,7 +419,10 @@ class QwenModel(nn.Module):
         if not dtype.is_floating_point:
             raise ValueError("Model dtype must be floating point")
         directory = Path(path)
-        config = ModelConfig.from_pretrained(directory)
+        options = options or ModelOptions()
+        config = ModelConfig.from_pretrained(directory, awq=options.awq)
+        if options.awq and dtype != torch.float16:
+            raise ValueError("AWQ requires FP16 inference")
         index_path = directory / "model.safetensors.index.json"
         weight_map = None
         if index_path.is_file():
@@ -434,7 +443,7 @@ class QwenModel(nn.Module):
         model.to_empty(device=device)
         if config.tie_word_embeddings:
             model.lm_head.weight = model.model.embed_tokens.weight
-        parameters = dict(model.named_parameters(remove_duplicate=False))
+        parameters = model.state_dict(keep_vars=True)
         targets = model.weight_targets()
         for source, (target, _) in targets.items():
             if target not in parameters:
@@ -453,8 +462,13 @@ class QwenModel(nn.Module):
                     target, rows = targets[name]
                     parameter = parameters[target]
                     tensor = weights.get_tensor(name)
-                    expected = parameter[rows[0] : rows[1]] if rows is not None else parameter
-                    if tensor.shape != expected.shape or not tensor.is_floating_point():
+                    expected = parameter
+                    if rows is not None:
+                        # Packed GEMM tensors concatenate output channels on the final axis.
+                        axis = -1 if name.endswith((".qweight", ".qzeros", ".scales")) else 0
+                        expected = parameter.narrow(axis, rows[0], rows[1] - rows[0])
+                    valid_dtype = tensor.dtype == expected.dtype if options.awq else tensor.is_floating_point()
+                    if tensor.shape != expected.shape or not valid_dtype:
                         raise ValueError(f"Invalid checkpoint tensor {name}")
                     # The embedding is canonical when a tied checkpoint stores both names.
                     if not (
@@ -462,10 +476,7 @@ class QwenModel(nn.Module):
                         and name == "lm_head.weight"
                         and "model.embed_tokens.weight" in seen
                     ):
-                        if rows is None:
-                            parameter.copy_(tensor)
-                        else:
-                            parameter[rows[0] : rows[1]].copy_(tensor)
+                        expected.copy_(tensor)
                     seen.add(name)
 
         if weight_map is not None and seen != weight_map.keys():
@@ -487,24 +498,33 @@ class QwenModel(nn.Module):
         they replace are accepted.
         """
         targets: dict[str, tuple[str, tuple[int, int] | None]] = {
-            name: (name, None) for name, _ in self.named_parameters(remove_duplicate=False)
+            name: (name, None) for name in self.state_dict()
         }
         for module_name, module in self.named_modules():
             weight_map = getattr(module, "_weight_map", None)
             if not weight_map:
                 continue
             prefix = f"{module_name}." if module_name else ""
-            for destination, _, _ in set(weight_map.values()):
-                targets.pop(f"{prefix}{destination}", None)
             for leaf, (target, start, stop) in weight_map.items():
-                targets[f"{prefix}{leaf}"] = (f"{prefix}{target}", (start, stop))
+                source_proj, suffix = leaf.rsplit(".", 1)
+                dest_proj = target.rsplit(".", 1)[0]
+                suffixes = (suffix,)
+                if self.options.awq and suffix == "weight":
+                    suffixes = ("qweight", "qzeros", "scales")
+                for suffix in suffixes:
+                    divisor = 8 if suffix in ("qweight", "qzeros") else 1
+                    destination = f"{prefix}{dest_proj}.{suffix}"
+                    targets.pop(destination, None)
+                    targets[f"{prefix}{source_proj}.{suffix}"] = (
+                        destination, (start // divisor, stop // divisor)
+                    )
         return targets
 
     def allocate_cache(self, slots: int, capacity: int, *, decode_kv: str = "gather") -> KVCache:
         config = self.config
         if slots < 1 or not 1 <= capacity <= config.max_position_embeddings:
             raise ValueError("Cache requires at least one slot and a capacity within the model context")
-        shape = (config.num_hidden_layers, slots, config.num_key_value_heads, capacity, config.head_dim)
+        shape = (config.num_hidden_layers, slots, getattr(self, "local_kv_heads", config.num_key_value_heads), capacity, config.head_dim)
         keys = torch.zeros(shape, device=self.device, dtype=self.dtype)
         if decode_kv not in ("gather", "view"):
             raise ValueError("decode_kv must be gather or view")
@@ -558,6 +578,7 @@ class QwenModel(nn.Module):
         *,
         logits: Tensor | None = None,
         check: bool = True,
+        unmasked: bool = False,
     ) -> None:
         """Greedy one-token step over fixed shapes for CUDA graph replay.
 
@@ -576,10 +597,14 @@ class QwenModel(nn.Module):
                 raise ValueError("A decode graph batch must cover the whole KV slot axis")
             if positions.numel() and int(positions.max()) >= width:
                 raise ValueError("Padded prefix width must exceed every position")
-        columns = self.column_index(width)
+            if unmasked and not torch.all(positions == width - 1):
+                raise ValueError("Unmasked decode requires an exact, uniform prefix")
         # A boolean mask keeps the same convention as the eager path and lets
         # SDPA reach its fused attention kernel instead of its math fallback.
-        mask = (columns[None, :] <= positions[:, None])[:, None, None, :]
+        mask = None
+        if not unmasked:
+            columns = self.column_index(width)
+            mask = (columns[None, :] <= positions[:, None])[:, None, None, :]
         cos, sin = self._rope_at(positions[:, None])
         hidden = self.model.embed_tokens(tokens).unsqueeze(1)
         for index, layer in enumerate(self.model.layers):
@@ -594,7 +619,11 @@ class QwenModel(nn.Module):
                 width,
                 mask,
             )
-        scores = self.lm_head(self.model.norm(hidden[:, 0]))
+        final = self.model.norm(hidden[:, 0])
+        if logits is None and hasattr(self.lm_head, "greedy"):
+            out.copy_(self.lm_head.greedy(final))
+            return
+        scores = self.lm_head(final)
         if logits is not None:
             logits.copy_(scores)
         out.copy_(scores.argmax(-1))
@@ -609,6 +638,7 @@ class QwenModel(nn.Module):
         lengths: Tensor,
         *,
         output_rows: list[int] | None = None,
+        greedy: bool = False,
     ) -> Tensor:
         """Append right-padded tokens and return the last valid logits for each row.
 
@@ -721,10 +751,11 @@ class QwenModel(nn.Module):
         cos, sin = self._rope_at(device_positions)
         for layer_index, layer in enumerate(self.model.layers):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
+        project = self.lm_head.greedy if greedy else self.lm_head
         if output_rows == []:
             logits = hidden.new_empty((0, self.config.vocab_size))
         elif compact and inverse is None and output_rows is None:
-            logits = self.lm_head(self.model.norm(hidden[:, 0]))
+            logits = project(self.model.norm(hidden[:, 0]))
         else:
             rows = (
                 torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)
@@ -734,7 +765,7 @@ class QwenModel(nn.Module):
             last_hidden = hidden[
                 rows.to(device, non_blocking=True), last_columns[rows].to(device, non_blocking=True)
             ]
-            logits = self.lm_head(self.model.norm(last_hidden))
+            logits = project(self.model.norm(last_hidden))
         if paged_cache is not None:
             paged_cache.commit(slots, ends)
         return logits

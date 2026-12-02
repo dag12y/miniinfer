@@ -57,6 +57,10 @@ class EngineConfig:
     sample_window: int = 1024
 
     compact_decode: bool = False
+    awq: bool = False
+    work_aware: bool = False
+    cublaslt: bool = False
+    tp2: bool = False
 
     def __post_init__(self):
         if self.kv_backend not in ("contiguous", "paged"):
@@ -95,7 +99,7 @@ class EngineConfig:
     def model_options(self) -> ModelOptions:
         return ModelOptions(
             fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp,
-            compact_decode=self.compact_decode,
+            compact_decode=self.compact_decode, awq=self.awq,
         )
 
 
@@ -187,6 +191,8 @@ class Engine:
         config = config or EngineConfig()
         device = torch.device(device)
         if device.type == "cuda":
+            if config.cublaslt:
+                torch.backends.cuda.preferred_blas_library("cublaslt")
             torch.cuda.set_device(device.index if device.index is not None else 0)
             if torch.cuda.get_device_capability(device) < (7, 5):
                 raise ValueError("MiniInfer CUDA execution targets SM 7.5 or newer")
@@ -194,6 +200,14 @@ class Engine:
             raise ValueError("Supported devices are CUDA and CPU")
         dtype = torch.float16 if device.type == "cuda" else torch.float32
         model = QwenModel.from_pretrained(model_dir, device, dtype, config.model_options)
+        if config.tp2:
+            import torch.distributed as dist
+
+            from .tensor_parallel import partition
+
+            if not dist.is_initialized() or dist.get_world_size() != 2:
+                raise ValueError("TP2 requires an initialized two-rank process group")
+            partition(model, dist.get_rank())
         return cls(model, config)
 
     @property
@@ -285,7 +299,7 @@ class Engine:
             torch.tensor([r.slot for r in batch]),
             torch.tensor([r.position for r in batch]),
             torch.tensor(list(map(len, rows))),
-            output_rows=output_rows,
+            output_rows=output_rows, **({"greedy": True} if self.config.tp2 else {}),
         )
         self._counts["model_calls"] += 1
         self._counts["batch_rows"] += len(batch)
@@ -304,6 +318,8 @@ class Engine:
                 positions[req.slot] = req.position
                 slots[req.slot] = req.slot
             out = self.graphs.decode(slots, positions, tokens)
+            if self.config.tp2 and self.graphs.failed is not None:
+                raise RuntimeError(f"TP2 collective capture failed: {self.graphs.failed}")
             if out is not None:
                 picked = out.tolist()
                 self.cache.graph_steps += 1
@@ -312,7 +328,7 @@ class Engine:
                 self._counts["graph_rows"] += len(decoding)
                 return [picked[req.slot] for req in decoding]
         logits = self._forward(decoding, [[r.last_token] for r in decoding])
-        return logits.argmax(-1).tolist()
+        return (logits if self.config.tp2 else logits.argmax(-1)).tolist()
 
     def _emit(self, req, token):
         if req.first_token is None and self.config.instrument:
@@ -390,7 +406,7 @@ class Engine:
                 if req.position < len(req.prompt):
                     self._prefill.append(req)
             if ready:
-                picked = logits.argmax(-1).tolist()
+                picked = (logits if self.config.tp2 else logits.argmax(-1)).tolist()
                 for i, token in zip(ready, picked, strict=True):
                     self._events.append(self._emit(batch[i], token))
         if self.config.instrument:

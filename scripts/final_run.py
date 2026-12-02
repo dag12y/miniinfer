@@ -20,26 +20,35 @@ from statistics import mean, median, stdev
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts.o2_run import verify, write
+from scripts.sprint_report import publish
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 URL = "http://127.0.0.1:8000"
 TTFT_LIMIT = 1.5
 ACCURACY_TOLERANCE = 0.04
-STABLE = {"decode_kv": "view", "fused_norm": True}
+STABLE = {"decode_kv": "view", "fused_norm": True, "fused_qkv": True, "fused_mlp": True}
 ARMS = {
     "control": STABLE,
-    "qkv": STABLE | {"fused_qkv": True},
-    "gate_up": STABLE | {"fused_mlp": True},
-    "both": STABLE | {"fused_qkv": True, "fused_mlp": True},
-    "decode_metadata": STABLE | {"compact_decode": True},
-    "chunk512": STABLE | {"prefill_chunk_size": 512},
-    "chunk1024": STABLE | {"prefill_chunk_size": 1024},
+    "tp2": STABLE | {"tp2": True},
+    "awq": STABLE | {"awq": True},
+    "awq_tp2": STABLE | {"awq": True, "tp2": True},
+    "graphs": STABLE | {"cuda_graphs": True},
+    "tp2_graphs": STABLE | {"tp2": True, "cuda_graphs": True},
+    "awq_graphs": STABLE | {"awq": True, "cuda_graphs": True},
+    "awq_tp2_graphs": STABLE | {"awq": True, "tp2": True, "cuda_graphs": True},
+    "routing": STABLE | {"work_aware": True},
+    "awq_routing": STABLE | {"awq": True, "work_aware": True},
+    "blaslt": STABLE | {"cublaslt": True},
 }
-TIMEOUT = {"environment": 60, "reference": 600, "diagnostics": 180, "gate": 240, "screen": 120,
-           "full": 420, "repro": 240, "profile": 180, "submission": 450}
+AWQ_MODEL = MODEL + "-AWQ"
+AWQ_REVISION = "3ecffa0ceb27851800f45519bab9c457a04405e1"
+TIMEOUT = {"environment": 60, "download": 540, "awq_download": 420, "reference": 660,
+           "awq_correctness": 480, "awq_bench": 300, "blas_bench": 120, "graph_probe": 240,
+           "gate": 300, "screen": 175, "full": 450, "repro": 260, "profile": 180, "submission": 480,
+           "diagnostics": 180}
 REPRO_RUNS = 3
-PREVIOUS_TOK_S = 668.1
+PREVIOUS_TOK_S = 739.8
 
 
 def flags(arm):
@@ -116,7 +125,7 @@ def server(model, arm, log_path):
         with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                               env=dict(os.environ, MINIINFER_TOKEN_AUDIT="1")) as proc:
             try:
-                for _ in range(60):
+                for _ in range(100):
                     if proc.poll() is not None:
                         raise RuntimeError(f"Server exited with {proc.returncode}")
                     try:
@@ -140,7 +149,7 @@ def server(model, arm, log_path):
 
 
 @contextmanager
-def capture_rows(bench):
+def capture_rows(bench, after_first=None):
     """Copy harness return values after its original asynchronous call."""
     calls = []
     original = bench._arun
@@ -148,6 +157,8 @@ def capture_rows(bench):
     def record(coro):
         rows = original(coro)
         calls.append(rows)
+        if len(calls) == 1 and after_first is not None:
+            after_first()
         return rows
 
     bench._arun = record
@@ -157,13 +168,27 @@ def capture_rows(bench):
         bench._arun = original
 
 
+def graph_measurement(arm, replicas, before):
+    if ARMS[arm].get("cuda_graphs"):
+        deltas = [r.get("graph_replay_steps", 0) - before.get(i, 0) for i, r in enumerate(replicas)]
+        if any(r.get("graph_failure") for r in replicas) or not all(n > 0 for n in deltas):
+            raise RuntimeError(f"Graph arm failed or did no timed replay on a worker: {deltas}")
+
+
 def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, previous):
     import numpy as np
 
-    with kr.collect_gpu_telemetry(dest / f"{phase}-gpu.csv"), capture_rows(bench) as calls:
+    count = 1 if ARMS[arm].get("tp2") else 2
+    before = {i: r.get("graph_replay_steps", 0) for i, r in previous.items()}
+
+    def after_warmup():
+        before.update({i: r.get("graph_replay_steps", 0) for i, r in enumerate(kr.replica_metrics(URL, count))})
+
+    phase_start = time.monotonic()
+    with kr.collect_gpu_telemetry(dest / f"{phase}-gpu.csv"), capture_rows(bench, after_warmup if warmup else None) as calls:
         metrics = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=warmup)
     rows = calls[-1]
-    replicas = kr.replica_metrics(URL, 2)
+    replicas = kr.replica_metrics(URL, 1 if ARMS[arm].get("tp2") else 2)
     kr.check_completions(replicas, expected)
     if len(rows) != len(workload) or any(not row["out_tokens"] for row in rows):
         raise RuntimeError("Incomplete timed workload")
@@ -179,7 +204,9 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
         start = len(previous.get(i, {}).get("token_audit", []))
         audit.extend(sequence[start:])
         raw_audit.extend(replica.pop("raw_token_audit")[start:])
-        next_previous[i] = {"token_audit": sequence, "graph_replay_steps": replica.get("graph_replay_steps", 0),
+        delta = replica.get("output_tokens", 0) - previous.get(i, {}).get("output_tokens", 0)
+        replica["phase_tok_s_including_warmup"] = delta / (time.monotonic() - phase_start)
+        next_previous[i] = {"output_tokens": replica.get("output_tokens", 0), "token_audit": sequence, "graph_replay_steps": replica.get("graph_replay_steps", 0),
                             "graph_fallback_steps": replica.get("graph_fallback_steps", 0),
                             "completed": replica.get("completed", 0)}
     if len(audit) != len(workload) + warmup or len(raw_audit) != len(audit):
@@ -197,6 +224,7 @@ def capture_metrics(bench, kr, workload, phase, dest, warmup, expected, arm, pre
                    replica_utilization={str(i): count / max(1, sum(counts))
                                         for i, count in enumerate(counts)})
     write(dest / f"{phase}.json", metrics)
+    graph_measurement(arm, replicas, before)
     write(dest / f"{phase}-requests.json", [
         {k: v for k, v in row.items() if k != "text"} |
         {"text_sha256": hashlib.sha256(row["text"].encode()).hexdigest()} for row in rows
@@ -229,7 +257,7 @@ def run_benchmark(bench, kr, model, arm, dest, workload, dev, stage):
         for idx, (phase, _) in enumerate(phases, 1):
             with capture_rows(bench) as calls:
                 predictions = bench.run_answers(URL, MODEL, [row["question"] for row in dev])
-            replicas = kr.replica_metrics(URL, 2)
+            replicas = kr.replica_metrics(URL, 1 if ARMS[arm].get("tp2") else 2)
             kr.check_completions(replicas, idx * len(dev))
             audit, raw_audit = [], []
             for i, replica in enumerate(replicas):
@@ -297,23 +325,63 @@ def worker(stage, arm, base, model, out, suffix):
         if len(devices) != 2 or any(device["capability"] != [7, 5] or "T4" not in device["name"]
                                     for device in devices):
             raise RuntimeError(f"Expected two Tesla T4 devices (SM 7.5), found {devices}")
+        topology = subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True, check=True)
+        hardware["topology"] = topology.stdout
         write(out / "environment.json", hardware)
         write(out / "packages.json", {key: importlib.metadata.version(key) for key in
                                       ("torch", "transformers", "safetensors", "fastapi", "uvicorn",
                                        "huggingface-hub", "httpx", "numpy", "pytest")})
         return
+    if stage in ("download", "awq_download"):
+        quantized = stage == "awq_download"
+        from scripts.colab_run import REVISION
+        path = Path(checkpoint(AWQ_MODEL if quantized else MODEL, AWQ_REVISION if quantized else REVISION))
+        write(out / ("awq-model.json" if quantized else "model.json"), {
+            "model": AWQ_MODEL if quantized else MODEL, "revision": AWQ_REVISION if quantized else REVISION,
+            "snapshot": str(path), "weights": {p.name: p.stat().st_size for p in path.glob("*.safetensors")}})
+        if path.name != (AWQ_REVISION if quantized else REVISION) or not list(path.glob("*.safetensors")):
+            raise RuntimeError("Missing pinned checkpoint")
+        return
+    if stage in ("awq_bench", "blas_bench", "graph_probe"):
+        command = {"awq_bench": ["scripts.bench_awq", "--model", model, "--output", str(out / "awq-bench.json")],
+                   "blas_bench": ["scripts.bench_blas", "--model", model, "--out", str(out / "blas-bench.json")],
+                   "graph_probe": ["scripts.graph_diagnostics", "--model", model, "--out", str(out / "graph-attention.json")]}
+        subprocess.run([sys.executable, "-m", *command[stage]], check=True)
+        if stage == "graph_probe" and load(out / "graph-attention.json")["status"] != "pass":
+            raise ValueError("Graph numerical diagnostic failed")
+        if stage != "graph_probe":
+            path = out / ("awq-bench.json" if stage == "awq_bench" else "blas-bench.json")
+            speed = load(path)["decode_speedup"]
+            if not math.isfinite(speed) or speed <= 1.0:
+                raise ValueError(f"Measured projection speedup {speed} did not exceed 1")
+        return
+    if stage == "awq_correctness":
+        colab.OUT = kr.OUT = out
+        colab.gpu_test(kr, "awq-correctness", ["tests/test_awq_gpu.py", "-k", "not graph"],
+                       dict(os.environ, MINIINFER_AWQ_MODEL=model))
+        return
     if stage == "gate":
         colab.OUT = kr.OUT = out / arm
         test_env = dict(os.environ, MINIINFER_FINAL_MODEL=model, MINIINFER_MODEL_PATH=model,
-                        MINIINFER_FINAL_OPTIONS=json.dumps(ARMS[arm]),
+                        MINIINFER_AWQ_MODEL=model, MINIINFER_FINAL_OPTIONS=json.dumps(ARMS[arm]),
                         MINIINFER_FINAL_CONTROL=str(out / "control/gate.pt"),
                         MINIINFER_FINAL_GATE=str(out / arm / "gate.pt"),
                         O2_PARITY_REPORT=str(out / arm / "component.json"),
                         O1_PARITY_REPORT=str(out / arm / "o1-parity.json"))
+        if ARMS[arm].get("tp2"):
+            colab.gpu_test(kr, "tp2", ["tests/test_tp2.py", "-k", "tp2_checkpoint"], test_env)
+            return
+        if ARMS[arm].get("awq"):
+            if ARMS[arm].get("cuda_graphs"):
+                colab.gpu_test(kr, "awq-graph", ["tests/test_awq_gpu.py", "-k", "graph"], test_env)
+            colab.gpu_test(kr, "awq-serving", ["tests/test_awq_serving.py"], test_env)
+            return
+        if ARMS[arm].get("cuda_graphs"):
+            colab.gpu_test(kr, "graph", ["tests/test_o2_graph_parity.py", "-k", "graph_replay"], test_env)
         colab.gpu_test(kr, "candidate", ["tests/test_final_gpu.py"], test_env)
         if arm == "control":
             colab.gpu_test(kr, "o1", ["tests/test_o1_parity.py"], test_env)
-        if ARMS[arm].get("fused_qkv") or ARMS[arm].get("fused_mlp"):
+        if arm == "control":
             colab.gpu_test(kr, "projection", ["tests/test_o2_graph_parity.py", "-k", "fused_"], test_env)
         return
     if stage == "diagnostics":
@@ -328,6 +396,11 @@ def worker(stage, arm, base, model, out, suffix):
         dest = out / arm / "profile"
         dest.mkdir()
         with kr.collect_gpu_telemetry(dest / "gpu.csv"):
+            if ARMS[arm].get("tp2"):
+                subprocess.run([sys.executable, "-m", "scripts.tp_launch", "scripts.profile_cuda", "--model-dir", model,
+                                "--output", str(dest), "--trace", "--batches", "8", *flags(arm)], check=True)
+                write(dest / "trace-summary.json", trace_stats(dest / "rank0/decode-trace.json"))
+                return
             subprocess.run([sys.executable, "scripts/profile_cuda.py", "--model-dir", model,
                             "--output", str(dest), "--batches", "8", "--trace", *flags(arm)], check=True)
         write(dest / "trace-summary.json", trace_stats(dest / "decode-trace.json"))
@@ -346,9 +419,16 @@ def worker(stage, arm, base, model, out, suffix):
             raise ValueError("Competition test.csv does not match the 200-row starter schema")
         dest = out / arm
         with server(model, arm, dest / "submission-server.log"):
-            with capture_rows(bench) as calls:
+            before = {}
+            count = 1 if ARMS[arm].get("tp2") else 2
+
+            def after_warmup():
+                before.update({i: r.get("graph_replay_steps", 0) for i, r in enumerate(kr.replica_metrics(URL, count))})
+
+            with capture_rows(bench, after_warmup) as calls:
                 measured = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=2)
-            replicas = kr.replica_metrics(URL, 2)
+            replicas = kr.replica_metrics(URL, 1 if ARMS[arm].get("tp2") else 2)
+            graph_measurement(arm, replicas, before)
             kr.check_completions(replicas, len(workload) + 2)
             if (len(calls[-1]) != len(workload) or any(r["out_tokens"] <= 0 for r in calls[-1])
                     or not (0 < measured["ttft_p99_s"] <= TTFT_LIMIT)
@@ -360,7 +440,7 @@ def worker(stage, arm, base, model, out, suffix):
             if (len(answers) != len(test) or any(not answer.strip() for answer in answers)
                     or any(r["out_tokens"] <= 0 for r in answer_calls[-1])):
                 raise RuntimeError("Incomplete test responses")
-            kr.check_completions(kr.replica_metrics(URL, 2), len(workload) + 2 + len(test))
+            kr.check_completions(kr.replica_metrics(URL, 1 if ARMS[arm].get("tp2") else 2), len(workload) + 2 + len(test))
         with (dest / "submission.tmp").open("w", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=("id", "answer", "tok_s", "ttft_p99_s"))
             writer.writeheader()
@@ -496,6 +576,11 @@ def select(summary):
     eligible = [r for r in ranked if not summary.get("control_failed", True)
                 and r["accuracy_pass"] and r["ttft_pass"] and r.get("reproducible")
                 and r.get("submission_verified")]
+    if eligible:
+        fastest = max(r["measured_submission"]["output_tok_s"] for r in eligible)
+        eligible.sort(key=lambda r: (r["measured_submission"]["output_tok_s"] < fastest * 0.995,
+                                     r["repro_statistics"]["ttft_p99_s"]["max"] >= 1.3,
+                                     -r["measured_submission"]["output_tok_s"]))
     summary["recommendation"] = eligible[0]["arm"] if eligible else None
     summary["best_available_tradeoff"] = ranked[0]["arm"] if ranked else None
     summary["qualification"] = (
@@ -504,12 +589,10 @@ def select(summary):
     )
 
 
-def checkpoint():
+def checkpoint(repo, revision):
     from huggingface_hub import snapshot_download
 
-    from scripts.colab_run import REVISION
-
-    return snapshot_download(MODEL, revision=REVISION, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"])
+    return snapshot_download(repo, revision=revision, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"])
 
 
 def suite(args):
@@ -529,21 +612,29 @@ def suite(args):
     submission_deadline = deadline - 60
     reproduction_deadline = submission_deadline - TIMEOUT["submission"]
     full_deadline = reproduction_deadline - REPRO_RUNS * TIMEOUT["repro"]
-    screening_deadline = min(started + 0.40 * 60 * args.minutes,
-                             full_deadline - 4 * TIMEOUT["full"])
+    screening_deadline = full_deadline - 4 * TIMEOUT["full"]
+    model = args.model_dir or ""
+    quantized_model = ""
 
     def save(stage):
         summary["stage"] = stage
         select(summary)
         write(out / "summary.json", summary)
+        publish(out, summary)
         snapshot(out, args.mirror)
 
     def run(stage, arm=None, suffix=""):
         limit = {"gate": screening_deadline, "screen": screening_deadline, "reference": screening_deadline,
-                 "diagnostics": screening_deadline, "full": full_deadline, "repro": reproduction_deadline,
+                 "diagnostics": deadline, "full": full_deadline, "repro": reproduction_deadline,
                  "submission": submission_deadline}.get(stage, deadline)
         stage_start = time.monotonic()
-        record = invoke(stage, arm, base, model, out, env, limit, suffix)
+        if stage in ("awq_correctness", "awq_bench", "graph_probe", "blas_bench", "awq_download", "download"):
+            limit = screening_deadline
+        path = quantized_model if ARMS.get(arm, {}).get("awq") or stage in ("awq_correctness", "awq_bench") else model
+        worker_env = dict(env, MAX_JOBS="1", TORCH_CUDA_ARCH_LIST="7.5")
+        if stage in ("download", "awq_download"):
+            worker_env["HF_HUB_OFFLINE"] = "0"
+        record = invoke(stage, arm, base, path, out, worker_env, limit, suffix)
         record.update(stage=stage, arm=arm, suffix=suffix, elapsed_s=round(time.monotonic() - stage_start, 2))
         results = summary["arms"][arm] if arm else summary
         results[stage + suffix] = record
@@ -568,7 +659,10 @@ def suite(args):
         model = model or ""
         if not run("environment"):
             raise RuntimeError("Environment validation failed")
-        model = model or checkpoint()
+        if not model:
+            if not run("download"):
+                raise RuntimeError("Pinned FP16 download failed")
+            model = load(out / "model.json")["snapshot"]
         path = Path(model)
         weights = {p.name: p.stat().st_size for p in path.glob("*.safetensors") if p.is_file()}
         if path.name != REVISION or not weights or min(weights.values()) <= 0 or not (path / "config.json").is_file():
@@ -583,18 +677,48 @@ def suite(args):
         summary["control_failed"] = not run("gate", "control")
         if summary["control_failed"]:
             raise RuntimeError("Stable control failed correctness validation")
-        run("diagnostics", "control")
+
         if not run("reference"):
             raise RuntimeError("Pinned reference dev evaluation failed")
         current_hf = load(out / "hf-dev.json")["accuracy"]
         accuracy_floor = round(max(0.48, current_hf) - ACCURACY_TOLERANCE, 3)
         summary.update(dev_accuracy_floor=accuracy_floor, dev_hf_accuracy=current_hf)
+        # Independent eligibility: a slow replica AWQ kernel can still benefit from the TP2 shard shapes.
+        awq_ok = run("awq_download")
+        if awq_ok:
+            quantized_model = load(out / "awq-model.json")["snapshot"]
+            awq_ok = run("awq_correctness")
+        awq_fast = awq_ok and run("awq_bench")
+        graph_ok = run("graph_probe")
+        blas_fast = run("blas_bench")
         screened = []
-        for arm in ARMS:
-            if arm != "control" and not run("gate", arm):
+        gated = set()
+        for arm, config in ARMS.items():
+            reason = None
+            if config.get("awq") and not awq_ok:
+                reason = "AWQ checkpoint or packed numerical gate failed"
+            elif config.get("awq") and not config.get("tp2") and not awq_fast:
+                reason = "Packed replica projection benchmark did not qualify"
+            elif config.get("cuda_graphs") and not graph_ok:
+                reason = "Graph diagnostic failed"
+            elif config.get("cublaslt") and not blas_fast:
+                reason = "cuBLASLt projection benchmark did not qualify"
+            elif config.get("tp2") and arm != "tp2" and "tp2" not in gated:
+                reason = "FP16 TP2 correctness failed"
+            elif arm == "awq_tp2_graphs" and "awq_tp2" not in gated:
+                reason = "Packed TP2 eager correctness failed"
+            if reason:
+                summary["arms"][arm]["rejection"] = reason
                 continue
+            if arm != "control" and not run("gate", arm):
+                summary["arms"][arm]["rejection"] = "Candidate correctness gate failed"
+                continue
+            gated.add(arm)
             if run("screen", arm):
-                screened.append(arm)
+                if screen_key(out, arm)[0]:
+                    summary["arms"][arm]["rejection"] = "Screen p99 exceeded the latency guard"
+                else:
+                    screened.append(arm)
         summary["screen_ranked"] = sorted(screened, key=lambda arm: screen_key(out, arm))
         finalists = [arm for arm in summary["screen_ranked"] if arm != "control"][:3]
         summary["finalists"] = ["control", *finalists]
@@ -617,7 +741,7 @@ def suite(args):
                 raise RuntimeError("Stable control full workload or evidence failed")
             save("full-ranking")
         select(summary)
-        for row in summary["ranked"]:
+        for row in sorted(summary["ranked"], key=lambda r: r["arm"] != "control"):
             if not row["accuracy_pass"] or not row["ttft_pass"]:
                 continue
             arm = row["arm"]
@@ -641,7 +765,7 @@ def suite(args):
                         "max": max(values), "sample_stdev": stdev(values),
                     }
                 row["median_repro_tok_s"] = row["repro_statistics"]["output_tok_s"]["median"]
-                row["median_above_668_1"] = row["median_repro_tok_s"] > PREVIOUS_TOK_S
+                row["median_above_739_8"] = row["median_repro_tok_s"] > PREVIOUS_TOK_S
                 if run("submission", arm):
                     try:
                         measured = verify_submission(base, out / arm)
@@ -649,21 +773,32 @@ def suite(args):
                         summary["arms"][arm]["submission"].update(status="failed", error=str(exc))
                         save("submission-validation")
                         continue
-                    shutil.copyfile(out / arm / "submission.csv", out / "submission.csv")
                     row["submission_verified"] = True
+                    row["measured_submission"] = measured
+                    select(summary)
+                    winner = summary["recommendation"]
+                    selected = next(r for r in summary["ranked"] if r["arm"] == winner)
+                    actual = selected["measured_submission"]
+                    shutil.copyfile(out / winner / "submission.csv", out / "submission.csv")
                     summary["winning_configuration"] = {
-                        "arm": arm, "flags": row["flags"], "submission_tok_s": measured["output_tok_s"],
-                        "submission_above_668_1": measured["output_tok_s"] > PREVIOUS_TOK_S,
+                        "arm": winner, "flags": flags(winner), "submission_tok_s": actual["output_tok_s"],
+                        "submission_above_739_8": actual["output_tok_s"] > PREVIOUS_TOK_S,
                     }
-                    break
+                    save("submission-verified")
+                    if reproduction_deadline - time.monotonic() < REPRO_RUNS * TIMEOUT["repro"]:
+                        break
             save("repeat")
         select(summary)
         winner = summary["recommendation"]
         if not winner:
             summary["winning_configuration"] = None
+        if winner:
+            shutil.copyfile(out / "submission.csv", out.parent / "submission.csv")
         for arm in dict.fromkeys(("control", winner)):
             if arm and deadline - time.monotonic() > TIMEOUT["profile"] + 30:
                 run("profile", arm)
+        if deadline - time.monotonic() > TIMEOUT["diagnostics"] + 30:
+            run("diagnostics", "control")
         summary["status"] = "complete" if winner else "unqualified"
     except BaseException:
         summary.update(status="failed", diagnostic=traceback.format_exc())

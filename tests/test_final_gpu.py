@@ -76,11 +76,12 @@ def test_candidate_on_pinned_checkpoint():
         if engine.graphs:
             result = engine.graphs.decode([0] + [engine.pad_slot] * 4, [position] + [0] * 4,
                                           [token] + [0] * 4)
-            assert result is not None, engine.graphs.failed
-            logits = engine.graphs.last_logits[:1]
-        else:
-            logits = model(torch.tensor([[token]], device="cuda"), cache, start,
-                           torch.full_like(start, position), torch.ones_like(start))
+            if result is not None:
+                compared.append(engine.graphs.last_logits[:1].cpu())
+                continue
+            assert engine.graphs.failed is None
+        logits = model(torch.tensor([[token]], device="cuda"), cache, start,
+                       torch.full_like(start, position), torch.ones_like(start))
         compared.append(logits.cpu())
 
     # Test naturally publishing, restoring and extending a shared prefix while

@@ -26,11 +26,15 @@ def main():
         p.add_argument("--fused-qkv", action="store_true", help="Pack query, key and value projections")
         p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
         p.add_argument("--fused-mlp", action="store_true", help="Pack the gate and up projections")
+        p.add_argument("--work-aware", action="store_true", help="Break replica load ties by remaining output budget")
+        p.add_argument("--cublaslt", action="store_true")
+        p.add_argument("--awq", action="store_true", help="Use a packed GEMM AWQ checkpoint")
         p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
         p.add_argument("--graph-max-shapes", type=int, default=EngineConfig.graph_max_shapes)
         p.add_argument("--prefill-chunk-size", type=int)
         p.add_argument("--no-instrument", action="store_true", help="Skip per-request latency samples")
         if name == "serve":
+            p.add_argument("--tp2", action="store_true", help="Shard one logical replica across two CUDA ranks")
             p.add_argument("--devices", default="cuda:0")
             p.add_argument("--model-name", default="Qwen/Qwen2.5-1.5B-Instruct")
             p.add_argument("--port", type=int, default=8000)
@@ -55,7 +59,8 @@ def main():
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
-        compact_decode=args.compact_decode,
+        tp2=getattr(args, "tp2", False),
+        compact_decode=args.compact_decode, awq=args.awq, work_aware=args.work_aware, cublaslt=args.cublaslt,
         cuda_graphs=args.cuda_graphs,
         graph_max_shapes=args.graph_max_shapes,
         instrument=not args.no_instrument,

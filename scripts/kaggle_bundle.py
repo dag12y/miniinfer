@@ -130,6 +130,8 @@ def build_final(owner, harness, output, revision):
                           "32 in flight", "≤ 1.5 s", "Do not edit `bench.py`", "submission.csv"):
         if required_text not in rules:
             raise ValueError(f"Competition starter is missing expected constraint: {required_text}")
+    if hashlib.sha256(notebook_raw).hexdigest() != "7c5bbc2826a1b25fea4fdfa8096a37ebbf0554d936c6512336224cdbc1b5a79f":
+        raise ValueError("Official starter digest changed")
     test_rows = list(csv.DictReader((data / "test.csv").open()))
     sample_rows = list(csv.DictReader((data / "sample_submission.csv").open()))
     if len(test_rows) != 200 or len(sample_rows) != 200 or list(sample_rows[0]) != [
@@ -138,10 +140,12 @@ def build_final(owner, harness, output, revision):
         raise ValueError("Competition test and sample submission schema changed")
     paths = [
         *sorted((ROOT / "src/miniinfer").glob("*.py")),
+        ROOT / "src/miniinfer/awq_sm75.cu",
         *(ROOT / f"scripts/{name}.py" for name in
-          ("final_run", "o2_run", "kaggle_run", "colab_run", "profile_cuda", "sprint_diagnostics")),
+          ("final_run", "o2_run", "kaggle_run", "colab_run", "profile_cuda", "sprint_diagnostics",
+           "graph_diagnostics", "bench_awq", "bench_blas", "tp_probe", "tp_launch", "sprint_report")),
         *(ROOT / f"tests/{name}.py" for name in
-          ("test_final_gpu", "test_o1_parity", "test_o2_graph_parity")),
+          ("test_final_gpu", "test_o1_parity", "test_o2_graph_parity", "test_awq_gpu", "test_awq_serving", "test_tp2")),
         ROOT / "pyproject.toml", ROOT / "LICENSE", ROOT / "README.md",
     ]
     source_files = {str(path.relative_to(ROOT)): path.read_bytes() for path in paths}
@@ -167,11 +171,12 @@ def build_final(owner, harness, output, revision):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, raw in source_files.items():
-            archive.writestr(name, raw)
-        archive.writestr("bench.py", harness_files["bench.py"])
-        archive.writestr("final-manifest.json", json.dumps(manifest, indent=2))
+            archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
+        for name, raw in (("bench.py", harness_files["bench.py"]), ("final-manifest.json", json.dumps(manifest, indent=2))):
+            archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
     encoded = base64.b64encode(buffer.getvalue()).decode()
-    setup = f"""import base64, io, pathlib, shutil, subprocess, sys, zipfile
+    setup = f"""import base64, io, pathlib, shutil, subprocess, sys, time, zipfile
+started = time.monotonic()
 import torch
 cuda_torch = str(torch.__version__)
 root = pathlib.Path('/kaggle/working/miniinfer-src')
@@ -181,7 +186,9 @@ sys.path.insert(0, str(root))
 constraint = root / 'torch-constraint.txt'
 constraint.write_text('torch==' + cuda_torch)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
-                '-c', str(constraint), '-e', str(root) + '[serve,bench]', 'pytest>=8', 'transformers==4.57.6'], check=True)
+                '-c', str(constraint), '-e', str(root) + '[serve,bench]', 'pytest==8.4.2', 'transformers==4.57.6',
+                'ninja==1.11.1.4', 'tokenizers==0.22.2', 'safetensors==0.8.0', 'huggingface-hub==0.36.2',
+                'httpx==0.28.1', 'numpy==2.1.3', 'fastapi==0.141.1', 'uvicorn==0.54.0'], check=True, timeout=420)
 subprocess.run([sys.executable, '-c', "import torch; assert torch.__version__ == " + repr(cuda_torch)], check=True)
 assert torch.cuda.device_count() == 2 and all(torch.cuda.get_device_capability(i) == (7, 5)
     and 'T4' in torch.cuda.get_device_name(i) for i in range(2)), 'Expected dual Tesla T4'
@@ -194,7 +201,7 @@ for name in ('workload.jsonl', 'dev.csv', 'test.csv', 'sample_submission.csv'):
     shutil.copyfile(source / name, base / 'data' / name)
 """
     run = """subprocess.run([sys.executable, '-u', '-m', 'scripts.final_run', '--base', str(base),
-                '--output', '/kaggle/working/miniinfer-results', '--minutes', '120'],
+                '--output', '/kaggle/working/miniinfer-results', '--minutes', str(max(1, int(120 - (time.monotonic() - started) / 60)))],
                cwd=root, check=True)
 print('Incremental archive:', '/kaggle/working/miniinfer-final-results.zip')
 """
@@ -202,6 +209,26 @@ print('Incremental archive:', '/kaggle/working/miniinfer-final-results.zip')
     def cell(source):
         return dict(cell_type="code", execution_count=None, metadata={}, outputs=[], source=source.splitlines(True))
 
+    # Preserve setup failures too (including GPU allocation and package resolution).
+    from textwrap import indent
+
+    setup = ("try:\n" + indent(setup, "    ") + """
+except Exception:
+    import json, pathlib, traceback, zipfile
+    working = pathlib.Path('/kaggle/working')
+    out = working / 'miniinfer-results'
+    out.mkdir(exist_ok=True)
+    failure = dict(status='failed', stage='setup', diagnostic=traceback.format_exc())
+    for p in (out / 'summary.json', out / 'miniinfer-summary.json', working / 'miniinfer-summary.json'):
+        p.write_text(json.dumps(failure, indent=2))
+    for p in (out / 'miniinfer-final-report.md', working / 'miniinfer-final-report.md'):
+        p.write_text('# Setup failure\\n\\n' + failure['diagnostic'])
+    with zipfile.ZipFile(working / 'miniinfer-final-results.zip', 'w') as z:
+        for p in out.iterdir():
+            if p.is_file():
+                z.write(p, p.name)
+    raise
+""")
     notebook = dict(nbformat=4, nbformat_minor=4,
                     metadata={"kernelspec": {"name": "python3", "display_name": "Python 3",
                                               "language": "python"}},

@@ -9,7 +9,9 @@ import logging
 import multiprocessing as mp
 import os
 import signal
+import time
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from queue import Empty
 from typing import TYPE_CHECKING, Any
@@ -80,27 +82,37 @@ def _work(model_dir, device, config, incoming, outgoing):
     # The parent coordinates shutdown. A terminal Ctrl-C also reaches all of
     # its children when the server shares the terminal's process group.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    resources = ExitStack()
     try:
         import torch
 
         from miniinfer.chat import load_tokenizer, prompt_ids, stop_ids
         from miniinfer.engine import Engine
 
-        torch_device = torch.device(device)
+        torch_device = torch.device(device[0] if config.tp2 else device)
         tokenizer = load_tokenizer(model_dir)
         eos_ids = stop_ids(model_dir, tokenizer)
-        engine = Engine.from_pretrained(model_dir, device, config)
+        if config.tp2:
+            from .tensor_parallel import coordinated
+
+            engine = resources.enter_context(coordinated(model_dir, device, config))
+        else:
+            engine = Engine.from_pretrained(model_dir, device, config)
         active: dict[str, _Decoding] = {}
         audit = deque(maxlen=1024) if os.environ.get("MINIINFER_TOKEN_AUDIT") == "1" else None
         raw_audit = deque(maxlen=1024) if audit is not None else None
         audit_inputs = {}
+        idle_seconds = 0.0
         outgoing.send(("ready", None, None))
         while True:
             for index in range(64):
                 try:
-                    command, request_id, payload = incoming.get(
-                        block=index == 0 and not engine.has_work
-                    )
+                    idle = index == 0 and not engine.has_work
+                    if idle:
+                        start = time.monotonic()
+                    command, request_id, payload = incoming.get(block=idle)
+                    if idle:
+                        idle_seconds += time.monotonic() - start
                 except Empty:
                     break
                 if command == "stop":
@@ -112,11 +124,11 @@ def _work(model_dir, device, config, incoming, outgoing):
                     audit_inputs.pop(request_id, None)
                     outgoing.send(("cancelled", request_id, None))
                 elif command == "metrics":
-                    metrics = dict(engine.metrics())
+                    metrics = dict(engine.metrics(), idle_wait_s=idle_seconds)
                     if torch_device.type == "cuda":
                         metrics.update(
-                            peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
-                            peak_reserved_bytes=torch.cuda.max_memory_reserved(device),
+                            peak_allocated_bytes=torch.cuda.max_memory_allocated(torch_device),
+                            peak_reserved_bytes=torch.cuda.max_memory_reserved(torch_device),
                         )
                     if audit is not None:
                         metrics["token_audit"] = list(audit)
@@ -163,6 +175,8 @@ def _work(model_dir, device, config, incoming, outgoing):
     except Exception as exc:
         logger.exception("Replica on %s failed", device)
         outgoing.send(("failed", None, f"{device}: {exc}"))
+    finally:
+        resources.close()
 
 
 @dataclass
@@ -171,6 +185,8 @@ class Job:
     admission: asyncio.Future[int]
     events: asyncio.Queue[GenerationEvent | WorkerUnavailable] = field(default_factory=asyncio.Queue)
     cancelled: bool = False
+    remaining: int = 0
+    limit: int = 0
 
 
 @dataclass
@@ -182,6 +198,7 @@ class _Replica:
     ready: asyncio.Future[None]
     reader: asyncio.Task | None = None
     pending: int = 0
+    remaining: int = 0
     failure: str | None = None
     stopped: bool = False
 
@@ -226,7 +243,8 @@ class ReplicaPool:
         context = mp.get_context("spawn")
         loop = asyncio.get_running_loop()
         try:
-            for index, device in enumerate(self.devices):
+            groups = [self.devices] if self.config.tp2 else self.devices
+            for index, device in enumerate(groups):
                 incoming = context.Queue()
                 # Closing the parent's writer makes worker exit visible even
                 # if the worker is killed in the middle of sending an event.
@@ -271,6 +289,10 @@ class ReplicaPool:
                 for event_id, event in payload:
                     job = self._jobs.get(event_id)
                     if job is not None:
+                        if self.config.work_aware:
+                            remaining = max(0, job.limit - event.completion_tokens)
+                            replica.remaining += remaining - job.remaining
+                            job.remaining = remaining
                         if not job.cancelled:
                             job.events.put_nowait(event)
                         if event.finish_reason is not None:
@@ -324,13 +346,17 @@ class ReplicaPool:
             raise WorkerUnavailable("No model replica is ready")
         index = min(
             available,
-            key=lambda i: (self._replicas[i].pending, (i - self._next_replica) % count),
+            key=lambda i: (self._replicas[i].pending, self._replicas[i].remaining,
+                           (i - self._next_replica) % count),
         )
         replica = self._replicas[index]
         if replica.pending >= self.config.max_queue:
             raise ReplicaBusy("All ready replica queues are full")
         self._next_replica = (index + 1) % count
         job = Job(index, asyncio.get_running_loop().create_future())
+        if self.config.work_aware:
+            job.limit = job.remaining = request.max_new_tokens
+            replica.remaining += job.remaining
         self._jobs[request.request_id] = job
         replica.pending += 1
         replica.incoming.put(("generate", request.request_id, request))
@@ -339,7 +365,9 @@ class ReplicaPool:
     def _release(self, request_id: str) -> Job | None:
         job = self._jobs.pop(request_id, None)
         if job is not None:
-            self._replicas[job.replica_index].pending -= 1
+            replica = self._replicas[job.replica_index]
+            replica.pending -= 1
+            replica.remaining -= job.remaining
         return job
 
     def cancel(self, request_id: str) -> None:
@@ -358,6 +386,7 @@ class ReplicaPool:
                 "pid": replica.process.pid,
                 "ready": replica.available,
                 "pending": replica.pending,
+                "remaining_output_budget": replica.remaining,
                 "failure": replica.failure,
             }
             for replica in self._replicas
