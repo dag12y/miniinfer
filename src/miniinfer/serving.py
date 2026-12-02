@@ -108,11 +108,19 @@ async def _while_connected(request: Request, operation):
         await asyncio.gather(work, watcher, return_exceptions=True)
 
 
-async def _events(job: Job):
+async def _events(job: Job, pool=None, started: float | None = None):
+    first = True
     while True:
         event = await job.events.get()
         if isinstance(event, WorkerUnavailable):
             raise event
+        if pool is not None and started is not None:
+            elapsed = (time.perf_counter() - started) * 1000
+            if first:
+                pool.record_timing(job, "http_first_event_ms", elapsed)
+                first = False
+            if event.finish_reason is not None:
+                pool.record_timing(job, "http_complete_ms", elapsed)
         yield event
         if event.finish_reason is not None:
             return
@@ -197,6 +205,7 @@ def create_app(
             body.max_completion_tokens or body.max_tokens or 256,
         )
         pool = app.state.pool
+        request_started = time.perf_counter()
         try:
             job = pool.submit(generation)
             prompt_tokens = await _while_connected(request, job.admission)
@@ -216,7 +225,7 @@ def create_app(
         if not body.stream:
             async def complete():
                 pieces = []
-                async for event in _events(job):
+                async for event in _events(job, pool, request_started):
                     pieces.append(event.text)
                 return {
                     **metadata,
@@ -253,7 +262,7 @@ def create_app(
 
             try:
                 yield chunk({"role": "assistant"})
-                async for event in _events(job):
+                async for event in _events(job, pool, request_started):
                     if event.text:
                         yield chunk({"content": event.text})
                 yield chunk({}, event.finish_reason)

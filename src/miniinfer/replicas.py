@@ -14,7 +14,11 @@ from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from queue import Empty
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
+
+from .timing import Timings
+from .timing import enabled as timing_enabled
 
 if TYPE_CHECKING:
     from miniinfer.engine import EngineConfig
@@ -187,6 +191,8 @@ class Job:
     cancelled: bool = False
     remaining: int = 0
     limit: int = 0
+    sent_at: float = 0.0
+    first_event_timed: bool = False
 
 
 @dataclass
@@ -201,6 +207,7 @@ class _Replica:
     remaining: int = 0
     failure: str | None = None
     stopped: bool = False
+    timings: Timings | None = None
 
     @property
     def available(self) -> bool:
@@ -254,7 +261,8 @@ class ReplicaPool:
                     name=f"miniinfer-{index}-{device}",
                     args=(self.model_dir, device, self.config, incoming, sender),
                 )
-                replica = _Replica(device, process, incoming, outgoing, loop.create_future())
+                replica = _Replica(device, process, incoming, outgoing, loop.create_future(),
+                                   timings=Timings() if timing_enabled() else None)
                 self._replicas.append(replica)
                 try:
                     process.start()
@@ -289,6 +297,10 @@ class ReplicaPool:
                 for event_id, event in payload:
                     job = self._jobs.get(event_id)
                     if job is not None:
+                        if replica.timings is not None and not job.first_event_timed:
+                            replica.timings.record("ipc_submit_to_event_ms",
+                                                   (perf_counter() - job.sent_at) * 1000)
+                            job.first_event_timed = True
                         if self.config.work_aware:
                             remaining = max(0, job.limit - event.completion_tokens)
                             replica.remaining += remaining - job.remaining
@@ -300,9 +312,15 @@ class ReplicaPool:
             elif kind == "metrics":
                 future = self._metrics.pop(index, None)
                 if future is not None and not future.done():
+                    if replica.timings is not None:
+                        payload["timing"] = {**payload.get("timing", {}),
+                                             "router": replica.timings.summary()}
                     future.set_result(payload)
             elif (job := self._jobs.get(request_id)) is not None:
                 if kind == "accepted":
+                    if replica.timings is not None:
+                        replica.timings.record("ipc_submit_to_accept_ms",
+                                               (perf_counter() - job.sent_at) * 1000)
                     if not job.admission.done():
                         job.admission.set_result(payload)
                 elif kind in {"rejected", "busy"}:
@@ -353,7 +371,7 @@ class ReplicaPool:
         if replica.pending >= self.config.max_queue:
             raise ReplicaBusy("All ready replica queues are full")
         self._next_replica = (index + 1) % count
-        job = Job(index, asyncio.get_running_loop().create_future())
+        job = Job(index, asyncio.get_running_loop().create_future(), sent_at=perf_counter())
         if self.config.work_aware:
             job.limit = job.remaining = request.max_new_tokens
             replica.remaining += job.remaining
@@ -403,6 +421,11 @@ class ReplicaPool:
             futures.append(future)
         details = [await asyncio.shield(future) if future is not None else {} for future in futures]
         return [{**status, **detail} for status, detail in zip(self.status(), details)]
+
+    def record_timing(self, job: Job, name: str, milliseconds: float) -> None:
+        timing = self._replicas[job.replica_index].timings
+        if timing is not None:
+            timing.record(name, milliseconds)
 
     async def close(self) -> None:
         if self._closing:
