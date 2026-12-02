@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import statistics
 from pathlib import Path
 
@@ -19,8 +20,8 @@ from miniinfer.awq import (
 )
 from miniinfer.model import ModelOptions, QwenModel
 
-DECODE_ROWS = (1, 2, 4, 8, 16, 24, 32)
-PREFILL_ROWS = (64, 256, 1024)
+DECODE_ROWS = (1, 2, 4, 8, 12, 16, 24, 32)
+PREFILL_ROWS = (64, 128, 256, 512, 1024)
 
 
 def write_report(path, report):
@@ -57,6 +58,36 @@ def summarize(records):
     return batches, speedup
 
 
+# Decode steps on both replicas in the archived V3 fresh FP16 control.
+FRESH_COUNTS = (318, 162, 104, 70, 64, 16, 5, 21, 36, 1, 4, 17, 21, 98, 305, 863)
+
+
+def projection_sequence(model, report, output):
+    """Stream all decoder weights once, then project the vocabulary once per step."""
+    layers = [(p, dequantize(p.qweight, p.qzeros, p.scales).T.contiguous())
+              for layer in model.model.layers for p in
+              (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate_up_proj, layer.mlp.down_proj)]
+    records = report["sequence"] = []
+    for batch, steps in enumerate(FRESH_COUNTS, 1):
+        inputs = {k: torch.randn(batch, k, dtype=torch.float16, device="cuda")
+                  for k in {weight.size(1) for _, weight in layers}}
+        def dense():
+            for p, weight in layers:
+                F.linear(inputs[p.in_features], weight, p.bias)
+            model.lm_head(inputs[model.config.hidden_size])
+
+        def packed():
+            for p, _ in layers:
+                p(inputs[p.in_features])
+            model.lm_head(inputs[model.config.hidden_size])
+
+        timings = {name: measure(fn, 2, 5, 1) for name, fn in (("fp16_ms", dense), ("candidate_ms", packed))}
+        records.append({"rows": batch, "steps": steps, **timings})
+        write_report(output, report)
+    return (sum(r["fp16_ms"] * r["steps"] for r in records)
+            / sum(r["candidate_ms"] * r["steps"] for r in records))
+
+
 @torch.inference_mode()
 def run(args):
     verify_pinned_snapshot(args.model)
@@ -86,7 +117,7 @@ def run(args):
             weight = dequantize(projection.qweight, projection.qzeros, projection.scales).T.contiguous()
         else:
             weight = projection.weight
-        prefill = PREFILL_ROWS if packed else PREFILL_ROWS[:-1]
+        prefill = PREFILL_ROWS
         for batch in (*DECODE_ROWS, *prefill):
             hidden = torch.randn(batch, weight.size(1), device="cuda", dtype=torch.float16)
             expected = F.linear(hidden, weight, projection.bias)
@@ -103,13 +134,23 @@ def run(args):
                               args.warmups, args.samples, args.repeats)
             # Both paths call the exact same tied FP16 vocabulary projection once.
             ms = measure(lambda: projection(hidden), args.warmups, args.samples, args.repeats) if packed else fp16_ms
-            records.append({"projection": name, "packed": packed, "rows": batch,
+            old_ms = None
+            if packed and projection.use_marlin:
+                projection.use_marlin = False
+                try:
+                    old_ms = measure(lambda: projection(hidden), 1, 3, 1)
+                finally:
+                    projection.use_marlin = True
+            records.append({"projection": name, "packed": packed, "wmma_ms": old_ms, "rows": batch,
                             "phase": "decode" if batch in DECODE_ROWS else "prefill",
                             "input_features": weight.size(1), "output_features": weight.size(0),
                             "calls_per_step": calls, "fp16_ms": fp16_ms, "candidate_ms": ms,
                             "speedup": fp16_ms / ms, "max_abs_error": error})
             write_report(args.output, report)
     batches, speedup = summarize(records)
+    if os.environ.get("MINIINFER_MARLIN") == "1":
+        report.update(isolated_decode_speedup=speedup, aggregation="V3 fresh step counts; all layer weights once")
+        speedup = projection_sequence(model, report, args.output)
     report.update(complete=True, batches=batches, decode_speedup=speedup)
     write_report(args.output, report)
 

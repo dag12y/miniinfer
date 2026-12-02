@@ -488,6 +488,10 @@ class QwenModel(nn.Module):
         missing = set(targets.values()) - covered
         if missing:
             raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(m[0] for m in missing))}")
+        if options.awq:
+            for module in model.modules():
+                if isinstance(module, AWQLinear):
+                    module.prepare_marlin()
         return model.eval()
 
     def weight_targets(self) -> dict[str, tuple[str, tuple[int, int] | None]]:

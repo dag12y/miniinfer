@@ -2,6 +2,7 @@
 """AutoAWQ GEMM W4A16 checkpoint layout and the native CUDA projection."""
 
 import hashlib
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -82,6 +83,15 @@ class AWQLinear(nn.Module):
         self.register_buffer("scales", torch.empty(groups, out_features, dtype=torch.float16))
         self.register_buffer("bias", torch.empty(out_features, dtype=torch.float16) if bias else None)
 
+        self.use_marlin = os.environ.get("MINIINFER_MARLIN") == "1"
+        self.marlin_weights = None
+
+    def prepare_marlin(self):
+        from miniinfer.marlin import repack
+
+        if self.use_marlin and self.qweight.is_cuda and self.out_features % 64 == 0:
+            self.marlin_weights = repack(self.qweight, self.qzeros, self.scales)
+
     def forward(self, hidden: Tensor) -> Tensor:
         if hidden.dtype != torch.float16 or hidden.shape[-1] != self.in_features:
             raise ValueError("AWQ requires FP16 activations with matching input channels")
@@ -90,5 +100,12 @@ class AWQLinear(nn.Module):
             weight = dequantize(self.qweight, self.qzeros, self.scales)
             return torch.nn.functional.linear(hidden, weight.T, self.bias)
         rows = hidden.reshape(-1, self.in_features).contiguous()
+        if self.use_marlin and self.out_features % 64 == 0:
+            from miniinfer.marlin import project
+
+            if self.marlin_weights is None:
+                self.prepare_marlin()
+            result = project(rows, self.marlin_weights, self.bias)
+            return result.view(*hidden.shape[:-1], self.out_features)
         result = cuda_backend().project(rows, self.qweight, self.qzeros, self.scales, self.bias)
         return result.view(*hidden.shape[:-1], self.out_features)

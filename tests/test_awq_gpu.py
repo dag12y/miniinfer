@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM75 kernel and pinned-checkpoint promotion gates."""
 
+import json
 import os
 from pathlib import Path
 
@@ -106,14 +107,33 @@ def test_pinned_teacher_forced_logits_kv_and_greedy_engine(snapshot):
     slots = torch.tensor([1, 0])
     models = (teacher, candidate)
     caches = [model.allocate_cache(2, 128, decode_kv="view") for model in models]
+    layer_outputs = [[], []]
+    def observe(bucket):
+        def hook(module, inputs, output):
+            bucket.append(output.detach().clone())
+        return hook
+
+    handles = [model.model.layers[0].register_forward_hook(observe(bucket))
+               for model, bucket in zip(models, layer_outputs, strict=True)]
+    audit = []
     for step in range(8):
         start = torch.zeros(2, dtype=torch.long) if step == 0 else lengths + step - 1
         count = lengths if step == 0 else torch.ones(2, dtype=torch.long)
         expected, actual = (model(tokens, kv, slots, start, count)
                             for model, kv in zip(models, caches, strict=True))
+        torch.testing.assert_close(layer_outputs[1].pop(), layer_outputs[0].pop(), atol=0.15, rtol=0.025)
+        choices = []
+        for logits in (expected, actual):
+            scores, indices = logits.float().topk(2)
+            choices.append({"top2": indices.tolist(), "margin": (scores[:, 0] - scores[:, 1]).tolist()})
+        audit.append({"step": step, "reference": choices[0], "candidate": choices[1]})
+        if filename := os.environ.get("MINIINFER_AWQ_AUDIT"):
+            Path(filename).write_text(json.dumps(audit, indent=2))
         torch.testing.assert_close(actual, expected, atol=0.15, rtol=0.025)
         assert torch.equal(actual.argmax(-1), expected.argmax(-1)), f"Top-1 mismatch at step {step}"
         tokens = expected.argmax(-1, keepdim=True)
+    for handle in handles:
+        handle.remove()
     for field in ("keys", "values"):
         torch.testing.assert_close(getattr(caches[1], field), getattr(caches[0], field), atol=.20, rtol=.025)
     eos = stop_ids(str(snapshot), tokenizer)

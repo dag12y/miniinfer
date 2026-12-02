@@ -1,0 +1,7 @@
+Marlin is Copyright (C) Marlin.2024 Elias Frantar, modified by Neural Magic
+and contributors to the vLLM project. Distributed under Apache-2.0 (see LICENSE).
+Source: https://github.com/vllm-project/vllm/tree/44693d5111dff8a720b76311e4d81f28cb56be1d/csrc/quantization/marlin
+core/scalar_type.hpp comes from csrc/core in the same revision.
+MiniInfer restricts marlin.cu (gemm.cu) to SM75 W4A16, FP32 accumulation
+and group size 128. bindings.cpp replaces the upstream stable-ABI wrapper.
+Python implements the 16 x 64 repack and group scale/zero permutations.
