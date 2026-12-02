@@ -30,8 +30,8 @@ def build(owner, harness, output, revision, mode):
     harness_bytes = harness.read_bytes()
     if hashlib.sha256(harness_bytes).hexdigest() != HARNESS_SHA:
         raise ValueError("Expected the untouched competition results/m2/bench.py")
-    if mode == "final":
-        build_final(owner, harness, output, revision)
+    if mode in ("final", "decode-trial"):
+        build_final(owner, harness, output, revision, decode_trial=mode == "decode-trial")
         return
     files = [
         ROOT / "pyproject.toml",
@@ -113,7 +113,7 @@ subprocess.run([py, '-m', 'pip', 'install', '--disable-pip-version-check', '-e',
     print(f"Built {output} for {metadata['id']} ({len(buffer.getvalue())} bytes zipped)")
 
 
-def build_final(owner, harness, output, revision):
+def build_final(owner, harness, output, revision, *, decode_trial=False):
     """Build the final dual-T4 experiment into the existing private kernel."""
     if revision != MODEL_REVISION:
         raise ValueError("Final qualification requires the pinned FP16 checkpoint")
@@ -148,6 +148,8 @@ def build_final(owner, harness, output, revision):
           ("test_final_gpu", "test_o1_parity", "test_o2_graph_parity", "test_awq_gpu", "test_awq_serving", "test_tp2")),
         ROOT / "pyproject.toml", ROOT / "LICENSE", ROOT / "README.md",
     ]
+    if decode_trial:
+        paths.append(ROOT / "scripts/tune_decode.py")
     source_files = {str(path.relative_to(ROOT)): path.read_bytes() for path in paths}
     manifest = {
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -167,7 +169,11 @@ def build_final(owner, harness, output, revision):
     dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *source_files], cwd=ROOT)
     if dirty.returncode or any(subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
                                                cwd=ROOT, capture_output=True).returncode for name in source_files):
-        raise ValueError("Commit the bundled source before recording a qualification revision")
+        if not decode_trial:
+            raise ValueError("Commit the bundled source before recording a qualification revision")
+        manifest["source_base_commit"] = manifest.pop("source_commit")
+        manifest["source_commit"] = "workspace-" + hashlib.sha256(
+            json.dumps(manifest["files"], sort_keys=True).encode()).hexdigest()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, raw in source_files.items():
@@ -209,6 +215,9 @@ print('Incremental archive:', '/kaggle/working/miniinfer-final-results.zip')
     def cell(source):
         return dict(cell_type="code", execution_count=None, metadata={}, outputs=[], source=source.splitlines(True))
 
+    if decode_trial:
+        run = ("import os\nos.environ['MINIINFER_TRIAL_PLAN'] = '/kaggle/working/miniinfer-results/decode-plan.json'\n" + run)
+
     # Preserve setup failures too (including GPU allocation and package resolution).
     from textwrap import indent
 
@@ -240,6 +249,8 @@ except Exception:
                     is_private=True, enable_gpu=True, machine_shape="NvidiaTeslaT4", enable_internet=True,
                     competition_sources=["llm-inference-sprint-2026"], dataset_sources=[],
                     kernel_sources=[], model_sources=[])
+    if decode_trial:
+        metadata.update(id=f"{owner}/miniinfer-fp16-decode-trial", title="MiniInfer FP16 Decode Trial")
     (output / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2))
     print(f"Built final experiment for {metadata['id']} (starter sha256 "
           f"{manifest['competition_starter_sha256']})")
@@ -253,6 +264,6 @@ if __name__ == "__main__":
     p.add_argument(
         "--revision", default=MODEL_REVISION, help="HF revision, resolved and recorded before loading"
     )
-    p.add_argument("--mode", choices=("validate", "competition", "matrix", "final"), default="competition")
+    p.add_argument("--mode", choices=("validate", "competition", "matrix", "final", "decode-trial"), default="competition")
     options = p.parse_args()
     build(**vars(options))

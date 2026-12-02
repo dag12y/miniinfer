@@ -41,6 +41,10 @@ ARMS = {
     "awq_routing": STABLE | {"awq": True, "work_aware": True},
     "blaslt": STABLE | {"cublaslt": True},
 }
+DECODE_PLAN = os.environ.get("MINIINFER_TRIAL_PLAN")
+if DECODE_PLAN:
+    ARMS = {"control": STABLE, "tuned": STABLE | {"decode_linear_plan": DECODE_PLAN}}
+
 AWQ_MODEL = MODEL + "-AWQ"
 AWQ_REVISION = "3ecffa0ceb27851800f45519bab9c457a04405e1"
 TIMEOUT = {"environment": 60, "download": 540, "awq_download": 420, "reference": 660,
@@ -684,13 +688,16 @@ def suite(args):
         accuracy_floor = round(max(0.48, current_hf) - ACCURACY_TOLERANCE, 3)
         summary.update(dev_accuracy_floor=accuracy_floor, dev_hf_accuracy=current_hf)
         # Independent eligibility: a slow replica AWQ kernel can still benefit from the TP2 shard shapes.
-        awq_ok = run("awq_download")
+        if DECODE_PLAN:
+            subprocess.run([sys.executable, "-m", "scripts.tune_decode", "--model", model,
+                            "--out", DECODE_PLAN], cwd=ROOT, env=env, check=True, timeout=240)
+        awq_ok = not DECODE_PLAN and run("awq_download")
         if awq_ok:
             quantized_model = load(out / "awq-model.json")["snapshot"]
             awq_ok = run("awq_correctness")
         awq_fast = awq_ok and run("awq_bench")
-        graph_ok = run("graph_probe")
-        blas_fast = run("blas_bench")
+        graph_ok = not DECODE_PLAN and run("graph_probe")
+        blas_fast = not DECODE_PLAN and run("blas_bench")
         screened = []
         gated = set()
         for arm, config in ARMS.items():

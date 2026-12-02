@@ -59,6 +59,7 @@ class EngineConfig:
     compact_decode: bool = False
     awq: bool = False
     work_aware: bool = False
+    decode_linear_plan: str | None = None
     cublaslt: bool = False
     tp2: bool = False
 
@@ -200,6 +201,13 @@ class Engine:
             raise ValueError("Supported devices are CUDA and CPU")
         dtype = torch.float16 if device.type == "cuda" else torch.float32
         model = QwenModel.from_pretrained(model_dir, device, dtype, config.model_options)
+        if config.decode_linear_plan:
+            from .decode_linear import install
+
+            if config.awq or config.tp2:
+                raise ValueError("Decode layout tuning requires dense FP16 replicas")
+            with torch.inference_mode():
+                install(model, config.decode_linear_plan)
         if config.tp2:
             import torch.distributed as dist
 

@@ -26,6 +26,7 @@ def main():
     p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
     p.add_argument("--fused-mlp", action="store_true")
     p.add_argument("--prefill-chunk-size", type=int)
+    p.add_argument("--decode-linear-plan", help="FP16 projection plan from scripts.tune_decode")
     p.add_argument("--cublaslt", action="store_true")
     p.add_argument("--awq", action="store_true")
     p.add_argument("--tp2", action="store_true")
@@ -58,6 +59,7 @@ def main():
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
+        decode_linear_plan=args.decode_linear_plan,
         compact_decode=args.compact_decode, awq=args.awq, work_aware=args.work_aware, cublaslt=args.cublaslt,
     )
     engine = Engine.from_pretrained(args.model_dir, device, config)
