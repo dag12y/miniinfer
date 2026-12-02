@@ -563,6 +563,14 @@ class QwenModel(nn.Module):
             self._columns[width] = cached
         return cached
 
+    def project_vocab(self, hidden: Tensor, *, greedy: bool = False) -> Tensor:
+        """Project normalized hidden rows, optionally padding one row to GEMM M=2."""
+        projection = self.lm_head.greedy if greedy and hasattr(self.lm_head, "greedy") else self.lm_head
+        if self.options.pad_head and not greedy and hidden.shape[0] == 1:
+            hidden = torch.cat((hidden, torch.zeros_like(hidden)), dim=0)
+            return projection(hidden)[:1]
+        return projection(hidden)
+
     def _rope_at(self, positions: Tensor) -> tuple[Tensor, Tensor]:
         cos, sin = self.rope_tables()
         flat = positions.reshape(-1)
@@ -629,13 +637,7 @@ class QwenModel(nn.Module):
         if logits is None and hasattr(self.lm_head, "greedy"):
             out.copy_(self.lm_head.greedy(final))
             return
-        if self.options.pad_head and final.shape[0] == 1:
-            # Some GEMM paths underutilize SMs at M=1. A zero sentinel row
-            # makes the vocabulary projection M=2; only the real row escapes.
-            padded_final = torch.cat((final, torch.zeros_like(final)), dim=0)
-            scores = self.lm_head(padded_final)[:1]
-        else:
-            scores = self.lm_head(final)
+        scores = self.project_vocab(final)
         if logits is not None:
             logits.copy_(scores)
         out.copy_(scores.argmax(-1))
@@ -763,11 +765,10 @@ class QwenModel(nn.Module):
         cos, sin = self._rope_at(device_positions)
         for layer_index, layer in enumerate(self.model.layers):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
-        project = self.lm_head.greedy if greedy else self.lm_head
         if output_rows == []:
             logits = hidden.new_empty((0, self.config.vocab_size))
         elif compact and inverse is None and output_rows is None:
-            logits = project(self.model.norm(hidden[:, 0]))
+            logits = self.project_vocab(self.model.norm(hidden[:, 0]), greedy=greedy)
         else:
             rows = (
                 torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)
@@ -777,7 +778,7 @@ class QwenModel(nn.Module):
             last_hidden = hidden[
                 rows.to(device, non_blocking=True), last_columns[rows].to(device, non_blocking=True)
             ]
-            logits = project(self.model.norm(last_hidden))
+            logits = self.project_vocab(self.model.norm(last_hidden), greedy=greedy)
         if paged_cache is not None:
             paged_cache.commit(slots, ends)
         return logits

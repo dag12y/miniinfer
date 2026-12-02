@@ -31,6 +31,14 @@ def test_padded_vocab_projection_matches_single_row_multistep_decode():
         torch.testing.assert_close(actuals[1], actuals[0], atol=1e-6, rtol=1e-5)
         assert actuals[1].argmax(-1).tolist() == actuals[0].argmax(-1).tolist()
 
+    eager_cache, padded_cache = eager.allocate_cache(1, 32), padded.allocate_cache(1, 32)
+    eager(prompt, eager_cache, row, torch.tensor([0]), torch.tensor([3]))
+    padded(prompt, padded_cache, row, torch.tensor([0]), torch.tensor([3]))
+    for step, token in enumerate((19, 23, 29), start=3):
+        expected = eager(torch.tensor([[token]]), eager_cache, row, torch.tensor([step]), torch.tensor([1]))
+        actual = padded(torch.tensor([[token]]), padded_cache, row, torch.tensor([step]), torch.tensor([1]))
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
 
 @pytest.fixture
 def reference_model():
