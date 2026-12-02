@@ -4,6 +4,8 @@ import platform
 
 import torch
 
+from . import __version__
+
 
 def hardware_info():
     devices = []
@@ -11,8 +13,8 @@ def hardware_info():
         prop = torch.cuda.get_device_properties(i)
         devices.append(dict(index=i, name=prop.name, capability=[prop.major, prop.minor],
                             memory_bytes=prop.total_memory))
-    packages = {}
-    for name in ("miniinfer", "torch", "transformers", "tokenizers", "safetensors", "triton", "fastapi"):
+    packages = {"miniinfer": __version__}
+    for name in ("torch", "transformers", "tokenizers", "safetensors", "triton", "fastapi"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:

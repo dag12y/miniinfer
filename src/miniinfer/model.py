@@ -1,6 +1,7 @@
 """Qwen2.5 inference and its contiguous KV cache."""
 
 import json
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -88,6 +89,7 @@ class ModelOptions:
     fused_mlp: bool = False
     compact_decode: bool = False
     awq: bool = False
+    pad_head: bool = False
 
 
 @dataclass
@@ -324,6 +326,11 @@ class _MLP(nn.Module):
             self.up_proj = linear(config.hidden_size, config.intermediate_size, bias=False)
             self._weight_map = {}
         self.down_proj = linear(config.intermediate_size, config.hidden_size, bias=False)
+        if awq:
+            # Only the wide MLP projections gain from Marlin at decode sizes (see AWQLinear).
+            for projection in (self.down_proj, *(
+                    (self.gate_up_proj,) if fused else (self.gate_proj, self.up_proj))):
+                projection.decode_marlin = True
 
     def forward(self, hidden: Tensor) -> Tensor:
         if self.fused:
@@ -388,7 +395,7 @@ class QwenModel(nn.Module):
     def __init__(self, config: ModelConfig, options: ModelOptions | None = None):
         super().__init__()
         self.config = config
-        self.options = options or ModelOptions()
+        self.options = options or ModelOptions(pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1")
         self.model = _Decoder(config, self.options)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._weight_map = {}
@@ -419,7 +426,7 @@ class QwenModel(nn.Module):
         if not dtype.is_floating_point:
             raise ValueError("Model dtype must be floating point")
         directory = Path(path)
-        options = options or ModelOptions()
+        options = options or ModelOptions(pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1")
         config = ModelConfig.from_pretrained(directory, awq=options.awq)
         if options.awq and dtype != torch.float16:
             raise ValueError("AWQ requires FP16 inference")
@@ -488,6 +495,10 @@ class QwenModel(nn.Module):
         missing = set(targets.values()) - covered
         if missing:
             raise ValueError(f"Missing checkpoint tensors: {', '.join(sorted(m[0] for m in missing))}")
+        if options.awq:
+            for module in model.modules():
+                if isinstance(module, AWQLinear):
+                    module.prepare_marlin()
         return model.eval()
 
     def weight_targets(self) -> dict[str, tuple[str, tuple[int, int] | None]]:
@@ -557,6 +568,14 @@ class QwenModel(nn.Module):
             self._columns[width] = cached
         return cached
 
+    def project_vocab(self, hidden: Tensor, *, greedy: bool = False) -> Tensor:
+        """Project normalized hidden rows, optionally padding one row to GEMM M=2."""
+        projection = self.lm_head.greedy if greedy and hasattr(self.lm_head, "greedy") else self.lm_head
+        if self.options.pad_head and not greedy and hidden.shape[0] == 1:
+            hidden = torch.cat((hidden, torch.zeros_like(hidden)), dim=0)
+            return projection(hidden)[:1]
+        return projection(hidden)
+
     def _rope_at(self, positions: Tensor) -> tuple[Tensor, Tensor]:
         cos, sin = self.rope_tables()
         flat = positions.reshape(-1)
@@ -623,7 +642,7 @@ class QwenModel(nn.Module):
         if logits is None and hasattr(self.lm_head, "greedy"):
             out.copy_(self.lm_head.greedy(final))
             return
-        scores = self.lm_head(final)
+        scores = self.project_vocab(final)
         if logits is not None:
             logits.copy_(scores)
         out.copy_(scores.argmax(-1))
@@ -751,11 +770,10 @@ class QwenModel(nn.Module):
         cos, sin = self._rope_at(device_positions)
         for layer_index, layer in enumerate(self.model.layers):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
-        project = self.lm_head.greedy if greedy else self.lm_head
         if output_rows == []:
             logits = hidden.new_empty((0, self.config.vocab_size))
         elif compact and inverse is None and output_rows is None:
-            logits = project(self.model.norm(hidden[:, 0]))
+            logits = self.project_vocab(self.model.norm(hidden[:, 0]), greedy=greedy)
         else:
             rows = (
                 torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)
@@ -765,7 +783,7 @@ class QwenModel(nn.Module):
             last_hidden = hidden[
                 rows.to(device, non_blocking=True), last_columns[rows].to(device, non_blocking=True)
             ]
-            logits = project(self.model.norm(last_hidden))
+            logits = self.project_vocab(self.model.norm(last_hidden), greedy=greedy)
         if paged_cache is not None:
             paged_cache.commit(slots, ends)
         return logits

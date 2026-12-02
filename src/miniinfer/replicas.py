@@ -16,7 +16,11 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import lru_cache
 from queue import Empty
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
+
+from .timing import Timings
+from .timing import enabled as timing_enabled
 
 if TYPE_CHECKING:
     from miniinfer.engine import EngineConfig
@@ -114,6 +118,15 @@ def _work(model_dir, device, config, incoming, outgoing):
 
         from miniinfer.chat import load_tokenizer, prompt_ids, stop_ids
         from miniinfer.engine import Engine
+        worker_timing = Timings(config.sample_window) if timing_enabled() else None
+
+        def send(message):
+            if worker_timing is None:
+                outgoing.send(message)
+                return
+            started = perf_counter()
+            outgoing.send(message)
+            worker_timing.record("worker_ipc_send_ms", (perf_counter() - started) * 1000)
 
         torch_device = torch.device(device[0] if config.tp2 else device)
         tokenizer = load_tokenizer(model_dir)
@@ -131,28 +144,43 @@ def _work(model_dir, device, config, incoming, outgoing):
         raw_audit = deque(maxlen=1024) if audit is not None else None
         audit_inputs = {}
         idle_seconds = 0.0
-        outgoing.send(("ready", None, None))
+        send(("ready", None, None))
         while True:
             for index in range(64):
                 try:
                     idle = index == 0 and not engine.has_work
                     if idle:
                         start = time.monotonic()
+                        idle_timing_start = perf_counter() if worker_timing is not None else 0.0
+                    receive_started = perf_counter() if worker_timing is not None else 0.0
                     command, request_id, payload = incoming.get(block=idle)
+                    if worker_timing is not None:
+                        worker_timing.record("worker_queue_receive_ms",
+                                             (perf_counter() - receive_started) * 1000)
                     if idle:
                         idle_seconds += time.monotonic() - start
+                        if worker_timing is not None:
+                            worker_timing.record("worker_idle_wait_ms",
+                                                 (perf_counter() - idle_timing_start) * 1000)
                 except Empty:
+                    if idle:
+                        idle_seconds += time.monotonic() - start
+                        if worker_timing is not None:
+                            worker_timing.record("worker_idle_wait_ms",
+                                                 (perf_counter() - idle_timing_start) * 1000)
                     break
                 if command == "stop":
-                    outgoing.send(("stopped", None, None))
+                    send(("stopped", None, None))
                     return
                 if command == "cancel":
                     if active.pop(request_id, None) is not None:
                         engine.cancel(request_id)
                     audit_inputs.pop(request_id, None)
-                    outgoing.send(("cancelled", request_id, None))
+                    send(("cancelled", request_id, None))
                 elif command == "metrics":
                     metrics = dict(engine.metrics(), idle_wait_s=idle_seconds)
+                    if worker_timing is not None:
+                        metrics["worker_timing"] = worker_timing.summary()
                     if torch_device.type == "cuda":
                         metrics.update(
                             peak_allocated_bytes=torch.cuda.max_memory_allocated(torch_device),
@@ -161,32 +189,44 @@ def _work(model_dir, device, config, incoming, outgoing):
                     if audit is not None:
                         metrics["token_audit"] = list(audit)
                         metrics["raw_token_audit"] = list(raw_audit)
-                    outgoing.send(("metrics", request_id, metrics))
+                    send(("metrics", request_id, metrics))
                 elif command == "generate":
                     if len(active) >= config.max_queue:
-                        outgoing.send(("busy", request_id, "Replica queue is full"))
+                        send(("busy", request_id, "Replica queue is full"))
                         continue
                     try:
+                        tokenize_started = perf_counter() if worker_timing is not None else 0.0
                         tokens = prompt_ids(tokenizer, payload.messages)
+                        if worker_timing is not None:
+                            worker_timing.record("prompt_tokenization_ms",
+                                                 (perf_counter() - tokenize_started) * 1000)
                     except Exception as exc:
-                        outgoing.send(("rejected", request_id, f"Could not render chat: {exc}"))
+                        send(("rejected", request_id, f"Could not render chat: {exc}"))
                         continue
                     try:
                         engine.submit(request_id, tokens, payload.max_new_tokens, eos_ids)
                     except ValueError as exc:
-                        outgoing.send(("rejected", request_id, str(exc)))
+                        send(("rejected", request_id, str(exc)))
                         continue
                     active[request_id] = _Decoding(decode_one=decode_one)
                     if audit is not None:
                         audit_inputs[request_id] = (_token_digest(tokens), payload.max_new_tokens)
-                    outgoing.send(("accepted", request_id, len(tokens)))
+                    send(("accepted", request_id, len(tokens)))
 
             if not engine.has_work:
                 continue
             events = []
-            for event in engine.step():
+            step_started = perf_counter() if worker_timing is not None else 0.0
+            step_events = engine.step()
+            if worker_timing is not None:
+                worker_timing.record("engine_step_wall_ms", (perf_counter() - step_started) * 1000)
+            for event in step_events:
                 decoding = active[event.request_id]
+                decode_started = perf_counter() if worker_timing is not None else 0.0
                 chunk = decoding.event(tokenizer, event.token_id, event.finish_reason, eos_ids)
+                if worker_timing is not None:
+                    worker_timing.record("full_history_detokenization_ms",
+                                         (perf_counter() - decode_started) * 1000)
                 if chunk.text or chunk.finish_reason is not None:
                     events.append((event.request_id, chunk))
                 if chunk.finish_reason is not None:
@@ -199,7 +239,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                         raw_audit.append([prompt_hash, limit, ids])
                     del active[event.request_id]
             if events:
-                outgoing.send(("events", None, events))
+                send(("events", None, events))
     except Exception as exc:
         logger.exception("Replica on %s failed", device)
         outgoing.send(("failed", None, f"{device}: {exc}"))
@@ -215,6 +255,8 @@ class Job:
     cancelled: bool = False
     remaining: int = 0
     limit: int = 0
+    sent_at: float = 0.0
+    first_event_timed: bool = False
 
 
 @dataclass
@@ -229,6 +271,7 @@ class _Replica:
     remaining: int = 0
     failure: str | None = None
     stopped: bool = False
+    timings: Timings | None = None
 
     @property
     def available(self) -> bool:
@@ -282,7 +325,8 @@ class ReplicaPool:
                     name=f"miniinfer-{index}-{device}",
                     args=(self.model_dir, device, self.config, incoming, sender),
                 )
-                replica = _Replica(device, process, incoming, outgoing, loop.create_future())
+                replica = _Replica(device, process, incoming, outgoing, loop.create_future(),
+                                   timings=Timings() if timing_enabled() else None)
                 self._replicas.append(replica)
                 try:
                     process.start()
@@ -314,9 +358,14 @@ class ReplicaPool:
             elif kind == "stopped":
                 replica.stopped = True
             elif kind == "events":
+                process_started = perf_counter() if replica.timings is not None else 0.0
                 for event_id, event in payload:
                     job = self._jobs.get(event_id)
                     if job is not None:
+                        if replica.timings is not None and not job.first_event_timed:
+                            replica.timings.record("ipc_submit_to_event_ms",
+                                                   (perf_counter() - job.sent_at) * 1000)
+                            job.first_event_timed = True
                         if self.config.work_aware:
                             remaining = max(0, job.limit - event.completion_tokens)
                             replica.remaining += remaining - job.remaining
@@ -325,12 +374,21 @@ class ReplicaPool:
                             job.events.put_nowait(event)
                         if event.finish_reason is not None:
                             self._release(event_id)
+                if replica.timings is not None:
+                    replica.timings.record("parent_event_processing_ms",
+                                           (perf_counter() - process_started) * 1000)
             elif kind == "metrics":
                 future = self._metrics.pop(index, None)
                 if future is not None and not future.done():
+                    if replica.timings is not None:
+                        payload["timing"] = {**payload.get("timing", {}),
+                                             "router": replica.timings.summary()}
                     future.set_result(payload)
             elif (job := self._jobs.get(request_id)) is not None:
                 if kind == "accepted":
+                    if replica.timings is not None:
+                        replica.timings.record("ipc_submit_to_accept_ms",
+                                               (perf_counter() - job.sent_at) * 1000)
                     if not job.admission.done():
                         job.admission.set_result(payload)
                 elif kind in {"rejected", "busy"}:
@@ -363,6 +421,19 @@ class ReplicaPool:
                 job.events.put_nowait(error)
             self._release(request_id)
 
+    def _route_key(self, index: int, count: int):
+        """Least pending requests first; remaining output budget then round robin break ties.
+
+        MINIINFER_ROUTE_BUDGET=1 (with --work-aware tracking) puts the remaining output budget
+        first, so both replicas reach the end-of-run drain with similar work left (v6: the
+        replicas emitted 10,480 and 11,216 tokens).
+        """
+        replica = self._replicas[index]
+        rotation = (index - self._next_replica) % count
+        if self.config.work_aware and os.getenv("MINIINFER_ROUTE_BUDGET") == "1":
+            return (replica.remaining, replica.pending, rotation)
+        return (replica.pending, replica.remaining, rotation)
+
     def submit(self, request: GenerationRequest) -> Job:
         if self._closing:
             raise WorkerUnavailable("Replica pool is shutting down")
@@ -372,16 +443,12 @@ class ReplicaPool:
         available = [index for index in range(count) if self._replicas[index].available]
         if not available:
             raise WorkerUnavailable("No model replica is ready")
-        index = min(
-            available,
-            key=lambda i: (self._replicas[i].pending, self._replicas[i].remaining,
-                           (i - self._next_replica) % count),
-        )
+        index = min(available, key=lambda i: self._route_key(i, count))
         replica = self._replicas[index]
         if replica.pending >= self.config.max_queue:
             raise ReplicaBusy("All ready replica queues are full")
         self._next_replica = (index + 1) % count
-        job = Job(index, asyncio.get_running_loop().create_future())
+        job = Job(index, asyncio.get_running_loop().create_future(), sent_at=perf_counter())
         if self.config.work_aware:
             job.limit = job.remaining = request.max_new_tokens
             replica.remaining += job.remaining
@@ -431,6 +498,11 @@ class ReplicaPool:
             futures.append(future)
         details = [await asyncio.shield(future) if future is not None else {} for future in futures]
         return [{**status, **detail} for status, detail in zip(self.status(), details)]
+
+    def record_timing(self, job: Job, name: str, milliseconds: float) -> None:
+        timing = self._replicas[job.replica_index].timings
+        if timing is not None:
+            timing.record(name, milliseconds)
 
     async def close(self) -> None:
         if self._closing:

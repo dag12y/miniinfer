@@ -1,6 +1,7 @@
 """Single-replica greedy generation, bounded admission and continuous batching."""
 
 import math
+import os
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, fields
@@ -10,6 +11,8 @@ import torch
 
 from .model import ModelOptions, QwenModel
 from .prefix import PrefixCache
+from .timing import Timings
+from .timing import enabled as timing_enabled
 
 _PERCENTILES = (50, 95, 99)
 
@@ -59,7 +62,6 @@ class EngineConfig:
     compact_decode: bool = False
     awq: bool = False
     work_aware: bool = False
-    decode_linear_plan: str | None = None
     cublaslt: bool = False
     tp2: bool = False
 
@@ -101,6 +103,7 @@ class EngineConfig:
         return ModelOptions(
             fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp,
             compact_decode=self.compact_decode, awq=self.awq,
+            pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1",
         )
 
 
@@ -126,6 +129,7 @@ class _Request:
     first_token: float | None = None
     prefill_calls: int = 0
     decode_steps: int = 0
+    inflight: int = 0  # overlap mode: launched decode tokens not yet seen by the host
 
 
 class Engine:
@@ -186,6 +190,29 @@ class Engine:
         self._decode_rows = Counter()
         self._steps = deque(maxlen=4096 if config.instrument else 0)
         self._step_index = 0
+        self._timing = Timings(config.sample_window) if timing_enabled() else None
+        self._prefill_rows = Counter()
+        # Keep live requests in the lowest slots. Fragmented slot sets make decode fall back to
+        # masked gathers that copy every live prefix per layer (V4 timing: 12-14 rows took
+        # 38-39 ms per step against 26.5 ms for a contiguous 16).
+        self._compact = (os.getenv("MINIINFER_COMPACT_SLOTS") == "1"
+                         and config.kv_backend == "contiguous")
+        # Prefill rows are padded to the widest chunk; v6 computed 13,338 real tokens as 19,357.
+        # A ratio > 1 stops adding rows once padded/real would exceed it (FIFO order is kept).
+        self._pad_ratio = float(os.getenv("MINIINFER_PREFILL_PAD_RATIO", "0"))
+        # One-step lookahead (SGLang's overlap scheduler): launch decode step N+1 on device-fed
+        # tokens before the host processes step N, so detokenization, IPC, bookkeeping and
+        # admission run while the GPU computes. EOS is seen one step late; that row is discarded.
+        self._overlap = (self.graphs is not None and self.graphs.feed and not config.tp2)
+        self._inflight = None  # (handle, [(request, slot)]) of the launched, uncollected step
+        if self.graphs is not None:
+            self.graphs.timings = self._timing
+            if self.graphs.prewarm_mode:
+                # Workload widths: prompts of 1,453-2,010 tokens plus up to 512 outputs.
+                widths = os.getenv("MINIINFER_GRAPH_PREWARM_WIDTHS", "1536,1792,2048,2304,2560,2816")
+                rows = int(os.getenv("MINIINFER_GRAPH_PREWARM_ROWS", "20"))
+                with torch.inference_mode():
+                    self.graphs.prewarm(range(1, rows + 1), [int(w) for w in widths.split(",")])
 
     @classmethod
     def from_pretrained(cls, model_dir: str | Path, device="cuda:0", config=None):
@@ -201,13 +228,6 @@ class Engine:
             raise ValueError("Supported devices are CUDA and CPU")
         dtype = torch.float16 if device.type == "cuda" else torch.float32
         model = QwenModel.from_pretrained(model_dir, device, dtype, config.model_options)
-        if config.decode_linear_plan:
-            from .decode_linear import install
-
-            if config.awq or config.tp2:
-                raise ValueError("Decode layout tuning requires dense FP16 replicas")
-            with torch.inference_mode():
-                install(model, config.decode_linear_plan)
         if config.tp2:
             import torch.distributed as dist
 
@@ -259,6 +279,35 @@ class Engine:
                 self.cache.release(req.slot)
             self._slots.append(req.slot)
 
+    def _compact_slots(self):
+        """Move the highest live request into the lowest free slot until live slots are contiguous.
+
+        Runs between steps, when every request's `position` counts exactly the KV entries it has
+        written. The prefix arena holds its own copies, so no other structure references a slot.
+        One move copies `position` entries per layer (~43 MB for a 1.5k-token request).
+        """
+        free = sorted(self._slots)
+        live = {req.slot: req for req in self._jobs.values() if req.slot >= 0}
+        while free and live:
+            low, high = free[0], max(live)
+            if high < low:
+                break
+            req = live.pop(high)
+            if req.position:
+                # Stream order puts these copies after any in-flight step, and `position`
+                # already counts that step's append, so the moved KV is complete.
+                for tensor in (self.cache.keys, self.cache.values):
+                    tensor[:, low, :, : req.position].copy_(tensor[:, high, :, : req.position])
+                self._counts["slot_move_positions"] += req.position
+            if self._overlap:
+                self.graphs.move_token(low, high)
+            req.slot = low
+            live[low] = req
+            free = sorted(free[1:] + [high])
+            self._counts["slot_moves"] += 1
+        # pop() hands out the lowest free slot, so admissions extend the contiguous range.
+        self._slots = sorted(free, reverse=True)
+
     def cancel(self, request_id):
         undelivered = len(self._events)
         if undelivered:
@@ -299,16 +348,31 @@ class Engine:
                 self._record("free_slots_at_admit", len(self._slots))
 
     def _forward(self, batch, rows, output_rows=None):
+        phase = "prefill" if output_rows is not None else "decode"
+        started = time.perf_counter() if self._timing is not None else 0.0
+        batch_size = len(batch)
+        metadata_started = started
         width = max(map(len, rows))
         inputs = torch.tensor([list(row) + [0] * (width - len(row)) for row in rows])
+        slots = torch.tensor([r.slot for r in batch])
+        positions = torch.tensor([r.position for r in batch])
+        lengths = torch.tensor(list(map(len, rows)))
+        if self._timing is not None:
+            self._timing.record(f"{phase}_metadata_host_ms", (time.perf_counter() - metadata_started) * 1000)
+            model_started = time.perf_counter()
+        cuda_span = (self._timing.cuda_start(f"{phase}_cuda_batch_{batch_size}_ms", self.model.device)
+                     if self._timing else None)
         logits = self.model(
             inputs,
             self.cache,
-            torch.tensor([r.slot for r in batch]),
-            torch.tensor([r.position for r in batch]),
-            torch.tensor(list(map(len, rows))),
+            slots,
+            positions,
+            lengths,
             output_rows=output_rows, **({"greedy": True} if self.config.tp2 else {}),
         )
+        if self._timing is not None:
+            self._timing.cuda_end(cuda_span)
+            self._timing.record(f"{phase}_host_ms", (time.perf_counter() - model_started) * 1000)
         self._counts["model_calls"] += 1
         self._counts["batch_rows"] += len(batch)
         self._counts["padded_input_positions"] += len(batch) * width
@@ -317,6 +381,7 @@ class Engine:
     def _decode_tokens(self, decoding):
         """Next greedy token per decoding request, preferring a captured graph."""
         if self.graphs is not None:
+            metadata_started = time.perf_counter() if self._timing is not None else 0.0
             rows = self.graphs.rows
             tokens = [0] * rows
             positions = [0] * rows
@@ -325,18 +390,31 @@ class Engine:
                 tokens[req.slot] = req.last_token
                 positions[req.slot] = req.position
                 slots[req.slot] = req.slot
+            if self._timing is not None:
+                self._timing.record("decode_metadata_host_ms",
+                                    (time.perf_counter() - metadata_started) * 1000)
+            started = time.perf_counter() if self._timing is not None else 0.0
             out = self.graphs.decode(slots, positions, tokens)
+            if self._timing is not None:
+                self._timing.record("graph_dispatch_host_ms", (time.perf_counter() - started) * 1000)
             if self.config.tp2 and self.graphs.failed is not None:
                 raise RuntimeError(f"TP2 collective capture failed: {self.graphs.failed}")
             if out is not None:
+                copied = time.perf_counter() if self._timing is not None else 0.0
                 picked = out.tolist()
+                if self._timing is not None:
+                    self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
                 self.cache.graph_steps += 1
                 self._counts["model_calls"] += 1
                 self._counts["batch_rows"] += len(decoding)
                 self._counts["graph_rows"] += len(decoding)
                 return [picked[req.slot] for req in decoding]
         logits = self._forward(decoding, [[r.last_token] for r in decoding])
-        return (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+        copied = time.perf_counter() if self._timing is not None else 0.0
+        result = (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+        if self._timing is not None:
+            self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
+        return result
 
     def _emit(self, req, token):
         if req.first_token is None and self.config.instrument:
@@ -371,15 +449,33 @@ class Engine:
         # Deliver the committed output before running the next model call.
         if self._events:
             return self._take_events()
+        if self._compact:
+            self._compact_slots()
         decoding = list(self._decode.values())
-        if decoding:
+        launched = False
+        if self._overlap:
+            # Launch first, then read the previous step: the host work below overlaps the GPU.
+            inflight = self._launch(decoding) if decoding else None
+            self._collect_inflight()
+            if inflight is not None:
+                self._inflight = inflight
+                launched = True
+                if self.config.instrument:
+                    self._decode_rows[len(decoding)] += 1
+            else:
+                decoding = list(self._decode.values())  # pipeline flushed: synchronous step
+        if decoding and not launched:
             for token, req in zip(self._decode_tokens(decoding), decoding, strict=True):
                 req.position += 1
                 req.decode_steps += 1
                 self._events.append(self._emit(req, token))
+            if self._overlap:
+                live = [req for req in decoding if req.request_id in self._decode]
+                self.graphs.set_tokens([req.slot for req in live], [req.last_token for req in live])
             if self.config.instrument:
                 self._decode_rows[len(decoding)] += 1
 
+        scheduler_started = time.perf_counter() if self._timing is not None else 0.0
         self._admit()
         batch, chunks = [], []
         width = 0
@@ -393,10 +489,20 @@ class Engine:
             chunk = req.prompt[req.position : req.position + available]
             if not chunk:
                 break
+            if self._pad_ratio > 1 and batch:
+                real = sum(map(len, chunks)) + len(chunk)
+                if (len(batch) + 1) * max(width, len(chunk)) > self._pad_ratio * real:
+                    self._counts["prefill_pad_deferrals"] += 1
+                    break
             batch.append(req)
             chunks.append(chunk)
             width = max(width, len(chunk))
+        if self._timing is not None:
+            self._timing.record("prefill_scheduler_host_ms",
+                                (time.perf_counter() - scheduler_started) * 1000)
         if batch:
+            if self._timing is not None:
+                self._prefill_rows[len(batch)] += 1
             self._counts["prefill_padded_tokens"] += len(batch) * width
             self._counts["prefill_batches"] += 1
             ready = [
@@ -414,15 +520,63 @@ class Engine:
                 if req.position < len(req.prompt):
                     self._prefill.append(req)
             if ready:
+                copied = time.perf_counter() if self._timing is not None else 0.0
                 picked = (logits if self.config.tp2 else logits.argmax(-1)).tolist()
+                if self._timing is not None:
+                    self._timing.record("cpu_token_copy_wait_ms", (time.perf_counter() - copied) * 1000)
                 for i, token in zip(ready, picked, strict=True):
                     self._events.append(self._emit(batch[i], token))
+                if self._overlap:
+                    live = [batch[i] for i in ready if batch[i].request_id in self._decode]
+                    self.graphs.set_tokens([req.slot for req in live], [req.last_token for req in live])
         if self.config.instrument:
             self._steps.append(
                 (len(decoding), len(self._waiting), len(self._slots), len(batch), len(self._events))
             )
             self._step_index += 1
         return self._take_events()
+
+    def _launch(self, decoding):
+        """Enqueue one graph decode step on device-fed tokens; None means use the synchronous path.
+
+        Requests at their length limit or EOS are still launched: their extra row is discarded
+        on collection, which keeps the live slots contiguous for the captured shapes.
+        """
+        capacity = self.cache.keys.shape[3]
+        if any(req.position >= capacity for req in decoding):
+            return None
+        rows = self.graphs.rows
+        slots = [self.pad_slot] * rows
+        positions = [0] * rows
+        for req in decoding:
+            slots[req.slot] = req.slot
+            positions[req.slot] = req.position
+        handle = self.graphs.launch(slots, positions)
+        if handle is None:
+            return None
+        for req in decoding:
+            req.position += 1
+            req.decode_steps += 1
+            req.inflight += 1
+        self.cache.graph_steps += 1
+        self._counts["model_calls"] += 1
+        self._counts["batch_rows"] += len(decoding)
+        self._counts["graph_rows"] += len(decoding)
+        self._counts["overlap_launches"] += 1
+        return handle, [(req, req.slot) for req in decoding]
+
+    def _collect_inflight(self):
+        """Emit the launched step's tokens; rows of requests that already finished are dropped."""
+        if self._inflight is None:
+            return
+        (handle, launched), self._inflight = self._inflight, None
+        tokens = self.graphs.collect(handle)
+        for req, slot in launched:
+            req.inflight -= 1
+            if self._jobs.get(req.request_id) is not req:
+                self._counts["overlap_discarded_rows"] += 1
+                continue
+            self._events.append(self._emit(req, tokens[slot]))
 
     def _take_events(self):
         events, self._events = self._events, []
@@ -457,6 +611,11 @@ class Engine:
             # [decoding rows, waiting, free slots, prefill rows, emitted events]
             counts["step_series"] = [list(row) for row in self._steps]
             counts["steps_observed"] = self._step_index
+        if self._timing is not None:
+            counts["timing"] = self._timing.summary()
+            counts["prefill_rows_histogram"] = {
+                str(k): v for k, v in sorted(self._prefill_rows.items())
+            }
         return counts
 
     def generate(self, prompts, max_new_tokens, eos_token_ids=()):

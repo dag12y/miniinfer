@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM75 kernel and pinned-checkpoint promotion gates."""
 
+import json
 import os
 from pathlib import Path
 
@@ -96,6 +97,16 @@ def test_pinned_teacher_forced_logits_kv_and_greedy_engine(snapshot):
     teacher = dense_teacher(snapshot)
     candidate = QwenModel.from_pretrained(snapshot, "cuda", torch.float16,
                                           ModelOptions(awq=True, fused_qkv=True, fused_mlp=True))
+    # Compare concatenated Q/K/V and gate/up against individually loaded teacher weights.
+    probe = torch.randn(12, candidate.config.hidden_size, device="cuda", dtype=torch.float16)
+    ref_layer, packed_layer = teacher.model.layers[0], candidate.model.layers[0]
+    for fused, separate in (
+        (packed_layer.self_attn.qkv_proj, (ref_layer.self_attn.q_proj, ref_layer.self_attn.k_proj,
+                                         ref_layer.self_attn.v_proj)),
+        (packed_layer.mlp.gate_up_proj, (ref_layer.mlp.gate_proj, ref_layer.mlp.up_proj)),
+    ):
+        expected = torch.cat([linear(probe) for linear in separate], dim=-1)
+        torch.testing.assert_close(fused(probe), expected, atol=0.025, rtol=0.01)
     tokenizer = load_tokenizer(snapshot)
     prompts = [prompt_ids(tokenizer, [{"role": "user", "content": question}]) for question in
                ("What is 14 plus 8?", "What is the capital city of France? Answer in one word.")]
@@ -106,14 +117,33 @@ def test_pinned_teacher_forced_logits_kv_and_greedy_engine(snapshot):
     slots = torch.tensor([1, 0])
     models = (teacher, candidate)
     caches = [model.allocate_cache(2, 128, decode_kv="view") for model in models]
+    layer_outputs = [[], []]
+    def observe(bucket):
+        def hook(module, inputs, output):
+            bucket.append(output.detach().clone())
+        return hook
+
+    handles = [model.model.layers[0].register_forward_hook(observe(bucket))
+               for model, bucket in zip(models, layer_outputs, strict=True)]
+    audit = []
     for step in range(8):
         start = torch.zeros(2, dtype=torch.long) if step == 0 else lengths + step - 1
         count = lengths if step == 0 else torch.ones(2, dtype=torch.long)
         expected, actual = (model(tokens, kv, slots, start, count)
                             for model, kv in zip(models, caches, strict=True))
+        torch.testing.assert_close(layer_outputs[1].pop(), layer_outputs[0].pop(), atol=0.15, rtol=0.025)
+        choices = []
+        for logits in (expected, actual):
+            scores, indices = logits.float().topk(2)
+            choices.append({"top2": indices.tolist(), "margin": (scores[:, 0] - scores[:, 1]).tolist()})
+        audit.append({"step": step, "reference": choices[0], "candidate": choices[1]})
+        if filename := os.environ.get("MINIINFER_AWQ_AUDIT"):
+            Path(filename).write_text(json.dumps(audit, indent=2))
         torch.testing.assert_close(actual, expected, atol=0.15, rtol=0.025)
         assert torch.equal(actual.argmax(-1), expected.argmax(-1)), f"Top-1 mismatch at step {step}"
         tokens = expected.argmax(-1, keepdim=True)
+    for handle in handles:
+        handle.remove()
     for field in ("keys", "values"):
         torch.testing.assert_close(getattr(caches[1], field), getattr(caches[0], field), atol=.20, rtol=.025)
     eos = stop_ids(str(snapshot), tokenizer)

@@ -181,6 +181,19 @@ def test_graph_plan_and_fallback_bounds():
     assert width_bucket(5000, DEFAULT_WIDTH_BUCKETS, 4096) is None
 
 
+def test_bucketed_uniform_shapes_are_keyed_by_width_bucket(monkeypatch):
+    monkeypatch.setenv("MINIINFER_GRAPH_BUCKETS", "1")
+    model = QwenModel(_tiny()).eval()
+    cache = model.allocate_cache(2, 48)
+    graphs = DecodeGraphs(model, cache, 1, backend="eager", width_buckets=(16, 32), keep_logits=True)
+    for position in (4, 7, 11):
+        out = graphs.decode([0, 1], [position, 0], [3, 0])
+        assert out is not None
+    assert graphs.captures == 1
+    assert graphs.metrics()["graph_widths"] == [16]
+    assert graphs._graphs[next(iter(graphs._graphs))].layout.unmasked is False
+
+
 def test_graph_cache_is_bounded_and_reports_metrics():
     model = QwenModel(_tiny()).eval()
     cache = model.allocate_cache(2, 48, decode_kv="gather")

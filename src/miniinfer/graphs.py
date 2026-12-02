@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CUDA graph replay over a basic KV slice containing exactly the live rows."""
 
+import os
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -39,10 +40,14 @@ class _Layout:
 
 
 class _Shape:
-    def __init__(self, model, cache, layout, out, logits):
+    def __init__(self, model, cache, layout, out, logits, timings=None, pool=None, tokens=None):
         self.model = model
+        self.pool = pool
         self.layout = layout
         physical = layout.physical
+        # Feed mode: the graph reads its input tokens from a persistent per-slot device buffer
+        # that the previous step's argmax was copied into, so the host never has to supply them.
+        self.tokens = tokens[physical] if tokens is not None else None
         self.cache = KVCache(cache.keys[:, physical], cache.values[:, physical])
         self.slots = torch.arange(layout.count, device=model.device)
         self.metadata = torch.empty((2, layout.count), dtype=torch.long, device=model.device)
@@ -51,20 +56,28 @@ class _Shape:
         self.out = out[physical]
         self.logits = logits[physical] if logits is not None else None
         self.graph = None
+        self.timings = timings
 
     def upload(self, tokens, positions):
         # A second call may arrive while DMA is reading this same pinned storage.
         if self.copied is not None:
+            started = time.perf_counter() if self.timings is not None else 0.0
             self.copied.synchronize()
+            if self.timings is not None:
+                self.timings.record("pinned_upload_wait_ms", (time.perf_counter() - started) * 1000)
         physical = self.layout.physical
-        self.host.copy_(torch.tensor([tokens[physical], positions[physical]], dtype=torch.long))
+        given = tokens[physical] if tokens is not None else [0] * self.layout.count
+        self.host.copy_(torch.tensor([given, positions[physical]], dtype=torch.long))
         self.metadata.copy_(self.host, non_blocking=True)
+        if self.tokens is not None and tokens is not None:
+            self.tokens.copy_(self.metadata[0])
         if self.copied is not None:
             self.copied.record(torch.cuda.current_stream(self.model.device))
 
     def body(self):
+        tokens = self.metadata[0] if self.tokens is None else self.tokens
         self.model.decode_static(
-            self.metadata[0], self.cache, self.slots, self.metadata[1], self.layout.width,
+            tokens, self.cache, self.slots, self.metadata[1], self.layout.width,
             self.out, logits=self.logits, check=False, unmasked=self.layout.unmasked,
         )
 
@@ -83,7 +96,7 @@ class _Shape:
                         self.body()
                 side.synchronize()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=side):
+                with torch.cuda.graph(graph, stream=side, pool=self.pool):
                     self.body()
                 self.graph = graph
             finally:
@@ -108,8 +121,13 @@ class DecodeGraphs:
     def __init__(
         self, model, cache, pad_slot: int, width_buckets=DEFAULT_WIDTH_BUCKETS,
         max_graphs: int = 16, keep_logits: bool = False, backend: str | None = None,
+        bucket_unmasked: bool | None = None,
     ):
         self.model = model
+        # Bucket exact uniform prefixes too when explicitly requested. This
+        # reduces graph shape churn at the cost of masking extra KV columns.
+        self.bucket_unmasked = (os.getenv("MINIINFER_GRAPH_BUCKETS") == "1"
+                                if bucket_unmasked is None else bucket_unmasked)
         self.cache = cache
         self.pad_slot = pad_slot
         self.rows = cache.keys.shape[1]
@@ -138,6 +156,24 @@ class DecodeGraphs:
         self._logits = (torch.zeros(self.rows, model.config.vocab_size, dtype=model.dtype, device=model.device)
                         if keep_logits else None)
         self._graphs: dict[_Layout, _Shape] = {}
+        self.timings = None
+        # Prewarm mode captures every expected shape before serving. One memory pool shared by
+        # all graphs keeps 100+ captures affordable: replays are serialized on one stream and
+        # every persistent input/output buffer lives outside the pool.
+        self.prewarm_mode = os.getenv("MINIINFER_GRAPH_PREWARM") == "1"
+        self._pool = (torch.cuda.graph_pool_handle()
+                      if self.prewarm_mode and backend == "cuda" else None)
+        self.prewarm_captures = 0
+        self.prewarm_s = 0.0
+        # Overlap (SGLang-style one-step lookahead): tokens stay on the device between steps and
+        # results reach the host through double-buffered pinned copies guarded by events.
+        self.feed = os.getenv("MINIINFER_OVERLAP") == "1"
+        self._tokens = (torch.zeros(self.rows, dtype=torch.long, device=model.device)
+                        if self.feed else None)
+        cuda = model.device.type == "cuda"
+        self._host_out = [torch.zeros(self.rows, dtype=torch.long, pin_memory=cuda) for _ in range(2)]
+        self._host_turn = 0
+        self.launches = 0
 
     @property
     def enabled(self) -> bool:
@@ -157,9 +193,70 @@ class DecodeGraphs:
         return None
 
     def decode(self, slots, positions, tokens):
+        entry = self._prepare(slots, positions, tokens, capture=True)
+        if entry is None:
+            return None
+        return self._run(entry)
+
+    def _run(self, entry):
+        span = (self.timings.cuda_start(f"graph_replay_cuda_batch_{entry.layout.count}_ms", self.model.device)
+                if self.timings is not None else None)
+        entry.replay()
+        if self.timings is not None:
+            self.timings.cuda_end(span)
+        if self._tokens is not None:
+            # Outside the graph, so capture warm-ups never advance the fed tokens.
+            self._tokens[entry.layout.physical].copy_(self._out[entry.layout.physical])
+        self.replays += 1
+        self.last_logits = self._logits
+        return self._out
+
+    def launch(self, slots, positions):
+        """Replay a prewarmed shape on device-fed tokens without waiting for the GPU.
+
+        Returns a handle for collect(), or None when this step needs the synchronous path
+        (no feed buffer, or the shape is not captured yet: capturing mid-pipeline would run
+        warm-ups on tokens the host has not seen).
+        """
+        if self._tokens is None:
+            return None
+        entry = self._prepare(slots, positions, None, capture=False)
+        if entry is None:
+            return None
+        self._run(entry)
+        physical = entry.layout.physical
+        host = self._host_out[self._host_turn]
+        self._host_turn ^= 1
+        host[physical].copy_(self._out[physical], non_blocking=True)
+        event = None
+        if self.model.device.type == "cuda":
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(self.model.device))
+        self.launches += 1
+        return host, event
+
+    @staticmethod
+    def collect(handle):
+        """Sampled token per physical slot from a launch(); blocks until that step finished."""
+        host, event = handle
+        if event is not None:
+            event.synchronize()
+        return host.tolist()
+
+    def set_tokens(self, slots, tokens):
+        """Host-known next inputs (first token after prefill, eager decode results)."""
+        if self._tokens is not None and slots:
+            index = torch.tensor(slots, dtype=torch.long, device=self._tokens.device)
+            self._tokens.index_copy_(0, index, torch.tensor(tokens, dtype=torch.long).to(self._tokens.device))
+
+    def move_token(self, low, high):
+        if self._tokens is not None:
+            self._tokens[low].copy_(self._tokens[high])
+
+    def _prepare(self, slots, positions, tokens, capture):
         if not self.enabled:
             return self._fallback("disabled")
-        if any(len(seq) != self.rows for seq in (slots, positions, tokens)):
+        if any(len(seq) != self.rows for seq in (slots, positions, *([tokens] if tokens is not None else []))):
             return self._fallback("row_count")
         live = [i for i, slot in enumerate(slots) if slot != self.pad_slot]
         if not live or any(i != slots[i] or positions[i] < 0 for i in live):
@@ -175,8 +272,12 @@ class DecodeGraphs:
         # Eager SDPA omits its mask for uniform offsets. Match its width and
         # dispatch, including singleton batches. Mixed offsets use a bool mask.
         unmasked = min(offsets) == exact - 1
-        layout = _Layout(live[0], step, len(live), exact if unmasked else bucket, unmasked)
+        layout = _Layout(live[0], step, len(live),
+                         bucket if (not unmasked or self.bucket_unmasked) else exact,
+                         unmasked and not self.bucket_unmasked)
         entry = self._graphs.get(layout)
+        if entry is None and not capture:
+            return self._fallback("uncaptured")
         if entry is None:
             if len(self._graphs) >= self.max_graphs:
                 # Singleton warmups can fill every entry with a different
@@ -189,12 +290,15 @@ class DecodeGraphs:
                 del self._graphs[victim]
                 self.evictions += 1
             try:
-                entry = _Shape(self.model, self.cache, layout, self._out, self._logits)
+                entry = _Shape(self.model, self.cache, layout, self._out, self._logits, self.timings,
+                               pool=self._pool, tokens=self._tokens)
                 entry.upload(tokens, positions)
                 if self.backend == "cuda":
                     start = time.perf_counter()
                     entry.capture()
                     self.capture_s += time.perf_counter() - start
+                    if self.timings is not None:
+                        self.timings.record("graph_capture_host_ms", (time.perf_counter() - start) * 1000)
             except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
                 if self.backend != "cuda":
                     raise
@@ -208,10 +312,33 @@ class DecodeGraphs:
             self.captures += 1
         else:
             entry.upload(tokens, positions)
-        entry.replay()
-        self.replays += 1
-        self.last_logits = self._logits
-        return self._out
+        return entry
+
+    def prewarm(self, counts, widths) -> int:
+        """Capture each (live rows, width bucket) decode shape before serving.
+
+        With slot compaction the live rows are always 0..n-1, so this set covers steady-state
+        decode. Captures write synthetic KV only into currently free slots at positions no
+        request reads before overwriting them (decode appends before attending, masks hide the
+        rest). Largest shapes go first so the shared pool is sized once.
+        """
+        started = time.perf_counter()
+        buckets = sorted({b for w in widths if (b := self.plan(int(w))) is not None}, reverse=True)
+        for bucket in buckets:
+            for count in sorted({int(c) for c in counts if 1 <= int(c) < self.rows}, reverse=True):
+                slots = list(range(count)) + [self.pad_slot] * (self.rows - count)
+                # Two distinct offsets make the batch ragged, i.e. the masked layout real decode uses.
+                positions = [bucket - 1 - (i % 2) for i in range(count)] + [0] * (self.rows - count)
+                if self.decode(slots, positions, [0] * self.rows) is None:
+                    break
+                self.prewarm_captures += 1
+        if self.backend == "cuda":
+            torch.cuda.synchronize(self.model.device)
+        # Report serving behaviour only.
+        self.replays = self.fallbacks = 0
+        self.reasons.clear()
+        self.prewarm_s = time.perf_counter() - started
+        return self.prewarm_captures
 
     def metrics(self) -> dict:
         widths = sorted({layout.width for layout in self._graphs})
@@ -230,4 +357,8 @@ class DecodeGraphs:
             "graph_evictions": self.evictions,
             "graph_hit_rate": self.replays / max(1, self.replays + self.fallbacks),
             "graph_widths": widths,
+            "graph_bucketed_uniform": self.bucket_unmasked,
+            "graph_prewarm_captures": self.prewarm_captures,
+            "graph_prewarm_s": round(self.prewarm_s, 3),
+            "graph_shared_pool": self._pool is not None,
         }

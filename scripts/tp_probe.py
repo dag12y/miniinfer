@@ -13,7 +13,12 @@ import torch.distributed as dist
 from miniinfer.engine import Engine, EngineConfig
 from miniinfer.model import ModelConfig, QwenModel
 from miniinfer.tensor_parallel import partition
-from scripts.o2_run import write
+
+
+def write(path, obj):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(obj, indent=2))
+    temp.replace(path)
 
 
 def boundary_outputs(model):

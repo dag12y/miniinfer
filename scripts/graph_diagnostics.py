@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import traceback
 from pathlib import Path
@@ -12,7 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from miniinfer.chat import load_tokenizer, prompt_ids
-from miniinfer.graphs import DecodeGraphs
+from miniinfer.graphs import DEFAULT_WIDTH_BUCKETS, DecodeGraphs
 from miniinfer.model import KVCache, QwenModel
 
 TEXTS = (
@@ -226,6 +227,65 @@ def _measure(fn):
 
 
 @torch.inference_mode()
+def bucket_sweep(model):
+    """Pair exact/unmasked and bucketed/masked uniform captures by width."""
+    widths = [w for w in (128, 129, 255, 256, 257, 511, 512, 513)
+              if w + 2 <= model.config.max_position_embeddings]
+    if not widths:
+        raise ValueError("Checkpoint context is too short for the graph bucket sweep")
+    maximum = max(widths)
+    capacity = next(w for w in DEFAULT_WIDTH_BUCKETS if w >= maximum + 1)
+    prompt = torch.arange(maximum, device=model.device).remainder(model.config.vocab_size).long()[None, :]
+    source = model.allocate_cache(1, capacity, decode_kv="view")
+    model(prompt, source, torch.tensor([0]), torch.tensor([0]), torch.tensor([maximum]))
+    rows = []
+    for width in widths:
+        token = int((width * 17 + 3) % model.config.vocab_size)
+        expected_cache = model.allocate_cache(1, capacity, decode_kv="view")
+        expected_cache.keys.copy_(source.keys)
+        expected_cache.values.copy_(source.values)
+        expected = model(torch.tensor([[token]], device=model.device), expected_cache,
+                         torch.tensor([0]), torch.tensor([width]), torch.tensor([1]))
+        paired = {}
+        exact_logits = None
+        for mode, bucketed in (("exact_unmasked", False), ("bucketed_masked", True)):
+            cache = model.allocate_cache(2, capacity, decode_kv="view")
+            cache.keys[:, 0:1].copy_(source.keys)
+            cache.values[:, 0:1].copy_(source.values)
+            graphs = DecodeGraphs(model, cache, 1, width_buckets=DEFAULT_WIDTH_BUCKETS,
+                                  max_graphs=1, keep_logits=True, bucket_unmasked=bucketed)
+            slots, offsets, tokens = [0, 1], [width, 0], [token, 0]
+            out = graphs.decode(slots, offsets, tokens)
+            if out is None or graphs.failed:
+                raise RuntimeError(f"{mode} graph did not capture/replay at prefix width {width}: {graphs.failed}")
+            observed = graphs.last_logits[:1]
+            if not bucketed:
+                exact_logits = observed.clone()
+            delta = float((observed.float() - expected.float()).abs().max().item())
+            token_mismatches = int((observed.argmax(-1) != expected.argmax(-1)).sum().item())
+            def replay():
+                result = graphs.decode(slots, offsets, tokens)
+                if result is None:
+                    raise RuntimeError("Graph replay fell back during the timing sweep")
+            paired[mode] = {"graph_width": graphs.metrics()["graph_widths"][0],
+                            "extra_prefix_columns": graphs.metrics()["graph_widths"][0] - (width + 1),
+                            "logits_max_abs_delta": delta, "token_mismatches": token_mismatches,
+                            "capture_s": graphs.metrics()["graph_capture_s"],
+                            "replay_upload_latency": _measure(replay),
+                            "metrics": graphs.metrics()}
+        rows.append({"uniform_prefix_width": width, **paired,
+                     "bucket_vs_exact_delta": float((observed - exact_logits).abs().max()),
+                     "bucket_vs_exact_replay_ratio": (
+                         paired["bucketed_masked"]["replay_upload_latency"]["median_ms"] /
+                         paired["exact_unmasked"]["replay_upload_latency"]["median_ms"])})
+    passed = all(
+        row[mode]["token_mismatches"] == 0 and row[mode]["logits_max_abs_delta"] < 0.05
+        for row in rows for mode in ("exact_unmasked", "bucketed_masked")
+    )
+    return {"passed": passed, "rows": rows, "timing": "CUDA events, 10 replays/sample, 5 samples"}
+
+
+@torch.inference_mode()
 def attention(model):
     cfg = model.config
     group = cfg.num_attention_heads // cfg.num_key_value_heads
@@ -274,7 +334,9 @@ def main():
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     report = {"status": "running", "checkpoint": str(args.model), "torch": torch.__version__,
-              "cuda": torch.version.cuda, "dtype": "float16", "checks": {}}
+              "cuda": torch.version.cuda, "dtype": "float16", "checks": {},
+              "bucketed_uniform_graphs": os.getenv("MINIINFER_GRAPH_BUCKETS") == "1",
+              "head_padding": os.getenv("MINIINFER_PAD_HEAD") == "1"}
 
     def save():
         tmp = args.out.with_suffix(args.out.suffix + ".tmp")
@@ -293,6 +355,7 @@ def main():
             ("historical_uniform", lambda: parity(model, prompts, uniform=True)),
             ("ragged", lambda: parity(model, prompts, uniform=False)),
             ("cache_safety", lambda: cache_safety(model)),
+            ("bucket_sweep", lambda: bucket_sweep(model)),
             ("attention", lambda: attention(model)),
         ):
             try:
@@ -303,7 +366,7 @@ def main():
         checks = report["checks"]
         report["attention_status"] = "failed" if "error" in checks["attention"] else "measured"
         report["status"] = ("pass" if all(checks[n].get("passed") for n in
-                                          ("historical_uniform", "ragged", "cache_safety")) else "fail")
+                                          ("historical_uniform", "ragged", "cache_safety", "bucket_sweep")) else "fail")
     except Exception:
         report.update(status="error", error=traceback.format_exc())
     save()

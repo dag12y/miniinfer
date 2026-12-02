@@ -27,7 +27,6 @@ def main():
         p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
         p.add_argument("--fused-mlp", action="store_true", help="Pack the gate and up projections")
         p.add_argument("--work-aware", action="store_true", help="Break replica load ties by remaining output budget")
-        p.add_argument("--decode-linear-plan", help="FP16 projection plan from scripts.tune_decode")
         p.add_argument("--cublaslt", action="store_true")
         p.add_argument("--awq", action="store_true", help="Use a packed GEMM AWQ checkpoint")
         p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
@@ -61,7 +60,6 @@ def main():
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
         tp2=getattr(args, "tp2", False),
-        decode_linear_plan=args.decode_linear_plan,
         compact_decode=args.compact_decode, awq=args.awq, work_aware=args.work_aware, cublaslt=args.cublaslt,
         cuda_graphs=args.cuda_graphs,
         graph_max_shapes=args.graph_max_shapes,

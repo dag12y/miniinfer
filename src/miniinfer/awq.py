@@ -2,6 +2,7 @@
 """AutoAWQ GEMM W4A16 checkpoint layout and the native CUDA projection."""
 
 import hashlib
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -82,13 +83,62 @@ class AWQLinear(nn.Module):
         self.register_buffer("scales", torch.empty(groups, out_features, dtype=torch.float16))
         self.register_buffer("bias", torch.empty(out_features, dtype=torch.float16) if bias else None)
 
+        self.use_marlin = os.environ.get("MINIINFER_MARLIN") == "1"
+        # Hybrid dispatch (V4 awq-bench.json): Marlin wins only for the MLP projections at decode
+        # sizes (gate/up 2.9x, down 1.9x at M=16) and loses for QKV/O at every size and for all
+        # prefill sizes >= 128 rows. Hybrid mode serves those from a dense FP16 copy of the same
+        # dequantized AWQ weights, so every path computes the one quantized model.
+        self.hybrid = os.environ.get("MINIINFER_AWQ_HYBRID") == "1"
+        self.marlin_max_rows = int(os.environ.get("MINIINFER_MARLIN_MAX_ROWS", "32"))
+        self.decode_marlin = False  # set by the MLP for its gate/up and down projections
+        for name in ("marlin_weight", "marlin_zeros", "marlin_scales", "dense_weight"):
+            self.register_buffer(name, None, persistent=False)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self.marlin_weight = self.marlin_zeros = self.marlin_scales = self.dense_weight = None
+
+    def prepare_marlin(self):
+        from miniinfer.marlin import repack
+
+        if self.hybrid:
+            if self.dense_weight is None:
+                # [N, K] like nn.Linear, so large-M projections reach the same cuBLAS kernels.
+                self.dense_weight = dequantize(self.qweight, self.qzeros, self.scales).T.contiguous()
+            if (self.decode_marlin and self.marlin_weight is None and self.qweight.is_cuda
+                    and self.out_features % 64 == 0):
+                self.marlin_weight, self.marlin_zeros, self.marlin_scales = repack(
+                    self.qweight, self.qzeros, self.scales)
+            return
+        if self.use_marlin and self.qweight.is_cuda and self.out_features % 64 == 0:
+            self.marlin_weight, self.marlin_zeros, self.marlin_scales = repack(self.qweight, self.qzeros, self.scales)
+
+    def _hybrid(self, rows: Tensor) -> Tensor:
+        if self.dense_weight is None:
+            self.prepare_marlin()
+        if self.marlin_weight is not None and rows.shape[0] <= self.marlin_max_rows:
+            from miniinfer.marlin import project
+
+            return project(rows, (self.marlin_weight, self.marlin_zeros, self.marlin_scales), self.bias)
+        return torch.nn.functional.linear(rows, self.dense_weight, self.bias)
+
     def forward(self, hidden: Tensor) -> Tensor:
         if hidden.dtype != torch.float16 or hidden.shape[-1] != self.in_features:
             raise ValueError("AWQ requires FP16 activations with matching input channels")
+        if self.hybrid:
+            rows = hidden.reshape(-1, self.in_features).contiguous()
+            return self._hybrid(rows).view(*hidden.shape[:-1], self.out_features)
         if hidden.device.type == "cpu":
             # Only for deterministic tiny checkpoint fixtures.
             weight = dequantize(self.qweight, self.qzeros, self.scales)
             return torch.nn.functional.linear(hidden, weight.T, self.bias)
         rows = hidden.reshape(-1, self.in_features).contiguous()
+        if self.use_marlin and self.out_features % 64 == 0:
+            from miniinfer.marlin import project
+
+            if self.marlin_weight is None:
+                self.prepare_marlin()
+            result = project(rows, (self.marlin_weight, self.marlin_zeros, self.marlin_scales), self.bias)
+            return result.view(*hidden.shape[:-1], self.out_features)
         result = cuda_backend().project(rows, self.qweight, self.qzeros, self.scales, self.bias)
         return result.view(*hidden.shape[:-1], self.out_features)
