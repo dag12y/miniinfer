@@ -8,6 +8,21 @@ import pytest
 import torch
 
 
+def _token_audit(logits, hf, control, prompt):
+    records = []
+    for step, (candidate, teacher, baseline) in enumerate(zip(logits, hf, control, strict=True)):
+        record = {"step": step, "position": len(prompt) + step - 1,
+                  "input_id": prompt[-1] if step == 0 else int(hf[step - 1].argmax())}
+        for name, scores in (("candidate", candidate), ("hf", teacher), ("control", baseline)):
+            values, indices = scores.float().topk(2)
+            record[name] = {"token_id": int(scores.argmax()), "top2_ids": indices.tolist(),
+                            "top2_logits": values.tolist(), "margin": float(values[0] - values[1])}
+        record["hf_max_abs_delta"] = float((candidate.float() - teacher.float()).abs().max())
+        record["control_max_abs_delta"] = float((candidate.float() - baseline.float()).abs().max())
+        records.append(record)
+    return records
+
+
 @pytest.mark.gpu
 @pytest.mark.integration
 @torch.inference_mode()
@@ -23,7 +38,7 @@ def test_candidate_on_pinned_checkpoint():
 
     options = json.loads(os.environ["MINIINFER_FINAL_OPTIONS"])
     options.setdefault("decode_kv", "view")
-    config = EngineConfig(max_batch_size=4, max_context=768, graph_keep_logits=True, **options)
+    config = EngineConfig(max_batch_size=4, max_context=1280, graph_keep_logits=True, **options)
     tokenizer = load_tokenizer(path)
     messages = [
         [{"role": "user", "content": f"Compute {n} minus 17. Show your reasoning."}]
@@ -70,12 +85,18 @@ def test_candidate_on_pinned_checkpoint():
 
     # Test naturally publishing, restoring and extending a shared prefix while
     # a different request decodes, then cancel it and reuse the released slot.
-    shared = prompts[0][:-5] + tokenizer(" Count the examples." * 70)["input_ids"]
-    first, second = shared + prompts[0][-5:], shared + prompts[1][-5:]
+    shared = (prompts[0][:-5] + tokenizer(" Count the examples." * 500)["input_ids"])[:1100]
+    assert len(shared) == 1100
+    first = shared + tokenizer(" Now add them.")["input_ids"] + prompts[0][-5:]
+    second = shared + tokenizer(" Now subtract them.")["input_ids"] + prompts[1][-5:]
+    assert first != second
     engine.submit("first", first, 20)
     while not (initial := engine.step()):
         assert engine.has_work
     assert initial[0].finish_reason is None
+    chunk = min(config.prefill_budget, config.prefill_chunk_size or config.prefill_budget)
+    first_prefill_calls = engine.metrics()["prefill_batches"]
+    assert first_prefill_calls == (len(first) + chunk - 1) // chunk
     engine.submit("second", second, 12, eos)
     overlap = engine.step()
     assert engine.cancel("first")
@@ -102,11 +123,19 @@ def test_candidate_on_pinned_checkpoint():
         expected = logits
     else:
         expected = torch.load(control, weights_only=True)
+    audit = _token_audit(logits, hf, expected, prompts[0])
     report = {"hf_top1_matches": int((logits.argmax(-1) == hf.argmax(-1)).sum()),
               "control_top1_matches": int((logits.argmax(-1) == expected.argmax(-1)).sum()),
               "teacher_forced_tokens": len(targets), "sequences": sequences,
               "hf_max_abs_logit_delta": float((logits.float() - hf.float()).abs().max()),
               "control_max_abs_logit_delta": float((logits.float() - expected.float()).abs().max()),
+              "prompt_ids": prompts[0], "steps": audit, "first_prefill_calls": first_prefill_calls,
+              "first_prompt_tokens": len(first),
+              "first_mismatch": {
+                  name: next((s["step"] for s in audit if s["candidate"]["token_id"] != s[name]["token_id"]),
+                             None)
+                  for name in ("hf", "control")
+              },
               "metrics": engine.metrics()}
     target.with_suffix(".json").write_text(json.dumps(report, indent=2))
     for reference in (hf, expected):

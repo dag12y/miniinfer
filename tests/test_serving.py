@@ -171,7 +171,9 @@ def test_generation_config_stop_token_is_counted_without_text(tiny_chat_model, e
         assert body["choices"][0]["message"]["content"] == ""
         assert body["choices"][0]["finish_reason"] == "stop"
         assert body["usage"]["completion_tokens"] == 1
-        (entry,) = client.get("/metrics").json()["replicas"][0]["token_audit"]
+        metrics = client.get("/metrics").json()["replicas"][0]
+        (entry,) = metrics["token_audit"]
+        assert metrics["raw_token_audit"] == [[*entry[:2], [5]]]
         assert entry[-1] == replicas._token_digest([5])
 
 

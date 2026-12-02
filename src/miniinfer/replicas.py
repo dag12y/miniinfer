@@ -92,6 +92,7 @@ def _work(model_dir, device, config, incoming, outgoing):
         engine = Engine.from_pretrained(model_dir, device, config)
         active: dict[str, _Decoding] = {}
         audit = deque(maxlen=1024) if os.environ.get("MINIINFER_TOKEN_AUDIT") == "1" else None
+        raw_audit = deque(maxlen=1024) if audit is not None else None
         audit_inputs = {}
         outgoing.send(("ready", None, None))
         while True:
@@ -119,6 +120,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                         )
                     if audit is not None:
                         metrics["token_audit"] = list(audit)
+                        metrics["raw_token_audit"] = list(raw_audit)
                     outgoing.send(("metrics", request_id, metrics))
                 elif command == "generate":
                     if len(active) >= config.max_queue:
@@ -154,6 +156,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                             ids = [*ids, event.token_id]
                         prompt_hash, limit = audit_inputs.pop(event.request_id)
                         audit.append([prompt_hash, limit, _token_digest(ids)])
+                        raw_audit.append([prompt_hash, limit, ids])
                     del active[event.request_id]
             if events:
                 outgoing.send(("events", None, events))

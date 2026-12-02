@@ -83,6 +83,7 @@ class ModelOptions:
     fused_norm: bool = False
     fused_qkv: bool = False
     fused_mlp: bool = False
+    compact_decode: bool = False
 
 
 @dataclass
@@ -118,8 +119,8 @@ class _AttentionLayout:
     slots: Tensor
     write_slots: Tensor
     write_positions: Tensor
-    batch_rows: Tensor
-    token_columns: Tensor
+    batch_rows: Tensor | None
+    token_columns: Tensor | None
     prefix_width: int
     mask: Tensor | None
     causal: bool
@@ -661,18 +662,34 @@ class QwenModel(nn.Module):
                 cache.gather_steps += 1
         ends = starts + lengths
         prefix_width = int(ends.max())
-        columns = torch.arange(width, device="cpu")
-        valid = columns < lengths[:, None]
-        batch_rows, token_columns = valid.nonzero(as_tuple=True)
-        last_columns = lengths - 1
-        # Pad positions reuse the last valid position and never produce KV entries.
-        positions = starts[:, None] + torch.minimum(columns, last_columns[:, None])
+        compact = direct_write and self.options.compact_decode
         device = self.device
-        # Zero-start batches can use the implicit causal mask even with right padding.
-        # A valid query only sees positions before the padding starts.
+        last_columns = lengths - 1
+        if compact:
+            # Validation above guarantees one valid token per row. Transfer both
+            # index vectors together and reuse them for mask, RoPE and KV writes.
+            device_slots, offsets = torch.stack((slots, starts)).to(device, non_blocking=True).unbind()
+            device_positions = offsets[:, None]
+            write_slots, write_offsets = device_slots, offsets
+            batch_rows = token_columns = None
+            paged = None
+        else:
+            columns = torch.arange(width, device="cpu")
+            valid = columns < lengths[:, None]
+            batch_rows, token_columns = valid.nonzero(as_tuple=True)
+            positions = starts[:, None] + torch.minimum(columns, last_columns[:, None])
+            device_positions = positions.to(device, non_blocking=True)
+            write_positions = positions[batch_rows, token_columns]
+            paged = None
+            if paged_cache is not None:
+                paged = paged_cache.prepare(slots, starts, ends, batch_rows, write_positions, prefix_width)
+            device_slots = slots.to(device, non_blocking=True)
+            write_slots = paged.write_pages if paged is not None else slots[batch_rows].to(device, non_blocking=True)
+            write_offsets = paged.write_offsets if paged is not None else write_positions.to(device, non_blocking=True)
+            batch_rows = batch_rows.to(device, non_blocking=True)
+            token_columns = token_columns.to(device, non_blocking=True)
         causal = bool(torch.all(starts == 0))
         uniform_decode = width == 1 and bool(torch.all(ends == prefix_width))
-        device_positions = positions.to(device, non_blocking=True)
         mask = None
         scores_per_query = batch * self.config.num_attention_heads * prefix_width
         # Fused causal SDPA handles the common prefill efficiently. Extremely
@@ -681,20 +698,12 @@ class QwenModel(nn.Module):
         query_block_size = max(1, score_limit // scores_per_query)
         if not (causal or uniform_decode) and query_block_size >= width:
             mask = torch.arange(prefix_width, device=device) <= device_positions[:, None, :, None]
-        write_positions = positions[batch_rows, token_columns]
-        paged = None
-        if paged_cache is not None:
-            paged = paged_cache.prepare(slots, starts, ends, batch_rows, write_positions, prefix_width)
         layout = _AttentionLayout(
-            slots=slots.to(device, non_blocking=True),
-            write_slots=(
-                paged.write_pages if paged is not None else slots[batch_rows].to(device, non_blocking=True)
-            ),
-            write_positions=(
-                paged.write_offsets if paged is not None else write_positions.to(device, non_blocking=True)
-            ),
-            batch_rows=batch_rows.to(device, non_blocking=True),
-            token_columns=token_columns.to(device, non_blocking=True),
+            slots=device_slots,
+            write_slots=write_slots,
+            write_positions=write_offsets,
+            batch_rows=batch_rows,
+            token_columns=token_columns,
             prefix_width=prefix_width,
             mask=mask,
             causal=causal,
@@ -706,7 +715,7 @@ class QwenModel(nn.Module):
         )
 
         input_ids = input_ids.to(device, non_blocking=True)
-        if not torch.all(valid):
+        if not compact and not torch.all(valid):
             input_ids = input_ids.masked_fill(~valid.to(device, non_blocking=True), 0)
         hidden = self.model.embed_tokens(input_ids)
         cos, sin = self._rope_at(device_positions)
@@ -714,6 +723,8 @@ class QwenModel(nn.Module):
             hidden = layer(hidden, cos, sin, cache.keys[layer_index], cache.values[layer_index], layout)
         if output_rows == []:
             logits = hidden.new_empty((0, self.config.vocab_size))
+        elif compact and inverse is None and output_rows is None:
+            logits = self.lm_head(self.model.norm(hidden[:, 0]))
         else:
             rows = (
                 torch.arange(batch) if output_rows is None else torch.tensor(output_rows, dtype=torch.long)

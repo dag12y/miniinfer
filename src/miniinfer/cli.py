@@ -24,6 +24,7 @@ def main():
         p.add_argument("--block-size", type=int, default=32)
         p.add_argument("--fused-norm", action="store_true", help="Use the fused RMSNorm kernel")
         p.add_argument("--fused-qkv", action="store_true", help="Pack query, key and value projections")
+        p.add_argument("--compact-decode", action="store_true", help="Share index buffers for eager KV writes")
         p.add_argument("--fused-mlp", action="store_true", help="Pack the gate and up projections")
         p.add_argument("--cuda-graphs", action="store_true", help="Replay captured decode graphs")
         p.add_argument("--graph-max-shapes", type=int, default=EngineConfig.graph_max_shapes)
@@ -54,6 +55,7 @@ def main():
         fused_norm=args.fused_norm,
         fused_qkv=args.fused_qkv,
         fused_mlp=args.fused_mlp,
+        compact_decode=args.compact_decode,
         cuda_graphs=args.cuda_graphs,
         graph_max_shapes=args.graph_max_shapes,
         instrument=not args.no_instrument,

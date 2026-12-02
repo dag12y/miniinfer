@@ -1,20 +1,21 @@
 import pytest
 import torch
 
-from miniinfer.model import ModelConfig, QwenModel
+from miniinfer.model import ModelConfig, ModelOptions, QwenModel
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize(
     "slot_ids,views",
     [([4], True), ([3, 1, 4, 2], True), ([5, 1, 3], True), ([7, 2, 1, 6], True), ([8, 2, 1, 5], False)],
 )
-def test_decode_matches_gather_for_slot_layouts(slot_ids, views, device, monkeypatch):
+def test_decode_matches_gather_for_slot_layouts(slot_ids, views, device, monkeypatch, compact):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     torch.manual_seed(31)
     m = (
-        QwenModel(ModelConfig(97, 48, 96, 2, 6, 2, 48))
+        QwenModel(ModelConfig(97, 48, 96, 2, 6, 2, 48), ModelOptions(compact_decode=compact))
         .eval()
         .to(device=device, dtype=torch.float16 if device == "cuda" else torch.float32)
     )

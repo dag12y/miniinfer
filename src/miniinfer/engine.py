@@ -56,6 +56,8 @@ class EngineConfig:
     instrument: bool = True
     sample_window: int = 1024
 
+    compact_decode: bool = False
+
     def __post_init__(self):
         if self.kv_backend not in ("contiguous", "paged"):
             raise ValueError("kv_backend must be contiguous or paged")
@@ -87,11 +89,13 @@ class EngineConfig:
             raise ValueError("graph_width_buckets must contain positive integers")
         if tuple(sorted(set(values))) != tuple(values):
             raise ValueError("graph_width_buckets must be sorted and unique")
+        object.__setattr__(self, "graph_width_buckets", tuple(values))
 
     @property
     def model_options(self) -> ModelOptions:
         return ModelOptions(
-            fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp
+            fused_norm=self.fused_norm, fused_qkv=self.fused_qkv, fused_mlp=self.fused_mlp,
+            compact_decode=self.compact_decode,
         )
 
 
