@@ -325,6 +325,31 @@ def reference_dev(bench, model, dev, out):
     write(out / "hf-dev.json", result)
 
 
+def check_stream(bench, kr, model, arm, dest):
+    from miniinfer.chat import load_tokenizer, stop_ids
+    from miniinfer.replicas import _Decoding
+
+    tokenizer = load_tokenizer(model)
+    eos = stop_ids(model, tokenizer)
+    text = "café 東京 🧩 ሰላም"
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    state = _Decoding()
+    chunks = [state.event(tokenizer, token, None, eos).text for token in ids]
+    end = state.event(tokenizer, next(iter(eos)), "stop", eos)
+    if "".join(chunks) + end.text != text or end.completion_tokens != len(ids) + 1:
+        raise ValueError("Unicode streaming fixture or EOS accounting failed")
+    messages = [{"role": "user", "content": "Repeat exactly: " + text}]
+    with server(model, arm, dest / "stream-server.log"):
+        row = bench._arun(bench._run(URL, MODEL, [{"messages": messages, "max_tokens": 24}], 1, None))[0]
+        replicas = kr.replica_metrics(URL, 2)
+        kr.check_completions(replicas, 1)
+        (audit,) = [entry for replica in replicas for entry in replica["raw_token_audit"]]
+        decoded = tokenizer.decode(audit[2], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        if decoded != row["text"] or row["out_tokens"] != len(audit[2]) or audit[1] != 24:
+            raise ValueError("Dual-replica SSE text or usage diverged from the raw token audit")
+    write(dest / "unicode-stream.json", {"raw_token_audit": audit, "chunks": chunks, "response": row})
+
+
 def worker(stage, arm, base, model, out, suffix):
     import bench
 
@@ -382,6 +407,8 @@ def worker(stage, arm, base, model, out, suffix):
                        dict(os.environ, MINIINFER_AWQ_MODEL=model))
         return
     if stage == "gate":
+        if V4 and arm not in ("timing", "marlin", "marlin_bucket"):
+            check_stream(bench, kr, model, arm, out / arm)
         colab.OUT = kr.OUT = out / arm
         test_env = dict(os.environ, MINIINFER_FINAL_MODEL=model, MINIINFER_MODEL_PATH=model,
                         MINIINFER_AWQ_MODEL=model, MINIINFER_FINAL_OPTIONS=json.dumps(ARMS[arm]),
@@ -396,6 +423,8 @@ def worker(stage, arm, base, model, out, suffix):
             if ARMS[arm].get("cuda_graphs"):
                 colab.gpu_test(kr, "awq-graph", ["tests/test_awq_gpu.py", "-k", "graph"], test_env)
             colab.gpu_test(kr, "awq-serving", ["tests/test_awq_serving.py"], test_env)
+            if V4:
+                check_stream(bench, kr, model, arm, out / arm)
             return
         if ARMS[arm].get("cuda_graphs"):
             colab.gpu_test(kr, "graph", ["tests/test_o2_graph_parity.py", "-k", "graph_replay"], test_env)
