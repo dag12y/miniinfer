@@ -39,7 +39,7 @@ class _Layout:
 
 
 class _Shape:
-    def __init__(self, model, cache, layout, out, logits):
+    def __init__(self, model, cache, layout, out, logits, timings=None):
         self.model = model
         self.layout = layout
         physical = layout.physical
@@ -51,11 +51,15 @@ class _Shape:
         self.out = out[physical]
         self.logits = logits[physical] if logits is not None else None
         self.graph = None
+        self.timings = timings
 
     def upload(self, tokens, positions):
         # A second call may arrive while DMA is reading this same pinned storage.
         if self.copied is not None:
+            started = time.perf_counter() if self.timings is not None else 0.0
             self.copied.synchronize()
+            if self.timings is not None:
+                self.timings.record("pinned_upload_wait_ms", (time.perf_counter() - started) * 1000)
         physical = self.layout.physical
         self.host.copy_(torch.tensor([tokens[physical], positions[physical]], dtype=torch.long))
         self.metadata.copy_(self.host, non_blocking=True)
@@ -138,6 +142,7 @@ class DecodeGraphs:
         self._logits = (torch.zeros(self.rows, model.config.vocab_size, dtype=model.dtype, device=model.device)
                         if keep_logits else None)
         self._graphs: dict[_Layout, _Shape] = {}
+        self.timings = None
 
     @property
     def enabled(self) -> bool:
@@ -189,12 +194,14 @@ class DecodeGraphs:
                 del self._graphs[victim]
                 self.evictions += 1
             try:
-                entry = _Shape(self.model, self.cache, layout, self._out, self._logits)
+                entry = _Shape(self.model, self.cache, layout, self._out, self._logits, self.timings)
                 entry.upload(tokens, positions)
                 if self.backend == "cuda":
                     start = time.perf_counter()
                     entry.capture()
                     self.capture_s += time.perf_counter() - start
+                    if self.timings is not None:
+                        self.timings.record("graph_capture_host_ms", (time.perf_counter() - start) * 1000)
             except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
                 if self.backend != "cuda":
                     raise
@@ -208,7 +215,11 @@ class DecodeGraphs:
             self.captures += 1
         else:
             entry.upload(tokens, positions)
+        span = (self.timings.cuda_start(f"graph_replay_cuda_batch_{len(live)}_ms", self.model.device)
+                if self.timings is not None else None)
         entry.replay()
+        if self.timings is not None:
+            self.timings.cuda_end(span)
         self.replays += 1
         self.last_logits = self._logits
         return self._out
