@@ -2,7 +2,7 @@
 
 MiniInfer is a GPU-first greedy inference engine for Qwen2.5-1.5B-Instruct. Each GPU runs an independent FP16 replica with its own request scheduler and KV cache. The first hardware target is Kaggle's pair of Tesla T4s. The development build supports contiguous KV and a paged PyTorch reference backend.
 
-The verified dual-T4 FP16 baseline measured 601.7 output tok/s in the original submission harness. See the [release-candidate measurements and validation protocol](docs/reports/dual-t4-sprint.md).
+The dual-T4 FP16 fallback, `stable-t4-654.5`, measured 654.5 output tok/s and 1.170 s p99 TTFT in the original submission harness. Start with the [experiment results and handoff](docs/reports/experiment-results.md) for run history, candidate outcomes, and evidence locations.
 
 ## Local development
 
