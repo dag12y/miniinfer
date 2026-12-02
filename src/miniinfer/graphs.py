@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CUDA graph replay over a basic KV slice containing exactly the live rows."""
 
+import os
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -112,8 +113,13 @@ class DecodeGraphs:
     def __init__(
         self, model, cache, pad_slot: int, width_buckets=DEFAULT_WIDTH_BUCKETS,
         max_graphs: int = 16, keep_logits: bool = False, backend: str | None = None,
+        bucket_unmasked: bool | None = None,
     ):
         self.model = model
+        # Bucket exact uniform prefixes too when explicitly requested. This
+        # reduces graph shape churn at the cost of masking extra KV columns.
+        self.bucket_unmasked = (os.getenv("MINIINFER_GRAPH_BUCKETS") == "1"
+                                if bucket_unmasked is None else bucket_unmasked)
         self.cache = cache
         self.pad_slot = pad_slot
         self.rows = cache.keys.shape[1]
@@ -180,7 +186,9 @@ class DecodeGraphs:
         # Eager SDPA omits its mask for uniform offsets. Match its width and
         # dispatch, including singleton batches. Mixed offsets use a bool mask.
         unmasked = min(offsets) == exact - 1
-        layout = _Layout(live[0], step, len(live), exact if unmasked else bucket, unmasked)
+        layout = _Layout(live[0], step, len(live),
+                         bucket if (not unmasked or self.bucket_unmasked) else exact,
+                         unmasked and not self.bucket_unmasked)
         entry = self._graphs.get(layout)
         if entry is None:
             if len(self._graphs) >= self.max_graphs:
@@ -241,4 +249,5 @@ class DecodeGraphs:
             "graph_evictions": self.evictions,
             "graph_hit_rate": self.replays / max(1, self.replays + self.fallbacks),
             "graph_widths": widths,
+            "graph_bucketed_uniform": self.bucket_unmasked,
         }

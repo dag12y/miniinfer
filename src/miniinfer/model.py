@@ -1,6 +1,7 @@
 """Qwen2.5 inference and its contiguous KV cache."""
 
 import json
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -88,6 +89,7 @@ class ModelOptions:
     fused_mlp: bool = False
     compact_decode: bool = False
     awq: bool = False
+    pad_head: bool = False
 
 
 @dataclass
@@ -388,7 +390,7 @@ class QwenModel(nn.Module):
     def __init__(self, config: ModelConfig, options: ModelOptions | None = None):
         super().__init__()
         self.config = config
-        self.options = options or ModelOptions()
+        self.options = options or ModelOptions(pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1")
         self.model = _Decoder(config, self.options)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._weight_map = {}
@@ -419,7 +421,7 @@ class QwenModel(nn.Module):
         if not dtype.is_floating_point:
             raise ValueError("Model dtype must be floating point")
         directory = Path(path)
-        options = options or ModelOptions()
+        options = options or ModelOptions(pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1")
         config = ModelConfig.from_pretrained(directory, awq=options.awq)
         if options.awq and dtype != torch.float16:
             raise ValueError("AWQ requires FP16 inference")
@@ -627,7 +629,13 @@ class QwenModel(nn.Module):
         if logits is None and hasattr(self.lm_head, "greedy"):
             out.copy_(self.lm_head.greedy(final))
             return
-        scores = self.lm_head(final)
+        if self.options.pad_head and final.shape[0] == 1:
+            # Some GEMM paths underutilize SMs at M=1. A zero sentinel row
+            # makes the vocabulary projection M=2; only the real row escapes.
+            padded_final = torch.cat((final, torch.zeros_like(final)), dim=0)
+            scores = self.lm_head(padded_final)[:1]
+        else:
+            scores = self.lm_head(final)
         if logits is not None:
             logits.copy_(scores)
         out.copy_(scores.argmax(-1))
