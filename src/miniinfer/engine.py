@@ -302,8 +302,6 @@ class Engine:
         phase = "prefill" if output_rows is not None else "decode"
         started = time.perf_counter() if self._timing is not None else 0.0
         batch_size = len(batch)
-        cuda_span = (self._timing.cuda_start(f"{phase}_cuda_batch_{batch_size}_ms", self.model.device)
-                     if self._timing else None)
         metadata_started = started
         width = max(map(len, rows))
         inputs = torch.tensor([list(row) + [0] * (width - len(row)) for row in rows])
@@ -313,6 +311,8 @@ class Engine:
         if self._timing is not None:
             self._timing.record(f"{phase}_metadata_host_ms", (time.perf_counter() - metadata_started) * 1000)
             model_started = time.perf_counter()
+        cuda_span = (self._timing.cuda_start(f"{phase}_cuda_batch_{batch_size}_ms", self.model.device)
+                     if self._timing else None)
         logits = self.model(
             inputs,
             self.cache,

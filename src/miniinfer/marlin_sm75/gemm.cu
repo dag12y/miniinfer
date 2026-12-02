@@ -25,7 +25,6 @@
 
 #include "kernel.h"
 
-#include <torch/headeronly/util/Exception.h>
 #include "marlin_template.h"
 namespace marlin {
 
@@ -225,7 +224,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
                int dev, cudaStream_t stream, int thread_k_init,
                int thread_n_init, int sms, bool use_atomic_add,
                bool use_fp32_reduce, bool is_zp_float) {
-  STD_TORCH_CHECK(prob_m > 0 && prob_n > 0 && prob_k > 0, "Invalid MNK = [",
+  MARLIN_CHECK(prob_m > 0 && prob_n > 0 && prob_k > 0, "Invalid MNK = [",
                   prob_m, ", ", prob_n, ", ", prob_k, "]");
 
   int group_blocks;
@@ -233,7 +232,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     group_blocks = -1;
   } else {
     group_blocks = group_size / 16;
-    STD_TORCH_CHECK(prob_k % group_blocks == 0, "prob_k = ", prob_k,
+    MARLIN_CHECK(prob_k % group_blocks == 0, "prob_k = ", prob_k,
                     " is not divisible by group_blocks = ", group_blocks);
   }
 
@@ -253,19 +252,19 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   int max_shared_mem = 0;
   cudaDeviceGetAttribute(&max_shared_mem,
                          cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-  STD_TORCH_CHECK(max_shared_mem > 0);
+  MARLIN_CHECK(max_shared_mem > 0);
 
   int major_capability, minor_capability;
   cudaDeviceGetAttribute(&major_capability, cudaDevAttrComputeCapabilityMajor,
                          dev);
   cudaDeviceGetAttribute(&minor_capability, cudaDevAttrComputeCapabilityMinor,
                          dev);
-  STD_TORCH_CHECK(major_capability * 10 + minor_capability >= 75,
+  MARLIN_CHECK(major_capability * 10 + minor_capability >= 75,
                   "marlin kernel only support Turing or newer GPUs.");
   int stages = 4;
   if (major_capability == 7 && minor_capability == 5) {
     stages = 2;
-    STD_TORCH_CHECK(a_type == vllm::kFloat16,
+    MARLIN_CHECK(a_type == vllm::kFloat16,
                     "Turing only support FP16 activation.");
   }
 
@@ -292,9 +291,9 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     if (thread_k != -1 && thread_n != -1) {
       thread_tfg = thread_config_t{thread_k, thread_n, default_threads};
       exec_cfg = exec_config_t{1, thread_tfg};
-      STD_TORCH_CHECK(prob_n % thread_n == 0, "prob_n = ", prob_n,
+      MARLIN_CHECK(prob_n % thread_n == 0, "prob_n = ", prob_n,
                       " is not divisible by thread_n = ", thread_n);
-      STD_TORCH_CHECK(prob_k % thread_k == 0, "prob_k = ", prob_k,
+      MARLIN_CHECK(prob_k % thread_k == 0, "prob_k = ", prob_k,
                       " is not divisible by thread_k = ", thread_k);
     } else {
       // Auto config
@@ -332,7 +331,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     int thread_k_blocks = thread_k / 16;
     int thread_n_blocks = thread_n / 16;
 
-    STD_TORCH_CHECK(
+    MARLIN_CHECK(
         is_valid_config(thread_tfg, thread_m_blocks, prob_m_split, prob_n,
                         prob_k, num_bits, group_size, has_zp, is_zp_float,
                         stages, max_shared_mem_new),
@@ -351,7 +350,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         is_zp_float, stages);
 
     if (kernel == MarlinDefault) {
-      STD_TORCH_CHECK(
+      MARLIN_CHECK(
           false, "Unsupported shapes: MNK = [", prob_m, ", ", prob_n, ", ",
           prob_k, "]", ", num_groups = ", num_groups,
           ", group_size = ", group_size, ", prob_m_split = ", prob_m_split,

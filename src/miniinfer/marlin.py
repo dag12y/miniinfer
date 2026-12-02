@@ -27,6 +27,7 @@ def repack(weight, zeros, scales):
         tiles = unpack(chunk).reshape(-1, 2, 4, 2, n // 64, 4, 2, 8)
         ordered = tiles.permute(0, 4, 7, 2, 5, 3, 6, 1).reshape(-1, 16 * n)
         blocks.append(pack_nibbles(ordered))
+
     def permute_groups(values):
         return values.reshape(-1, 8, 8).transpose(1, 2).reshape(-1, n).contiguous()
 
@@ -40,24 +41,36 @@ def backend():
     from torch.utils.cpp_extension import load
 
     path = Path(__file__).with_name("marlin_sm75")
-    return load(name="miniinfer_marlin_sm75", sources=[str(path / f) for f in ("bindings.cpp", "gemm.cu")],
-                extra_cflags=["-O2"], extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr",
-                                                         "-gencode=arch=compute_75,code=sm_75"])
+    cuda_flags = [
+        "-O3", "--expt-relaxed-constexpr", "-gencode=arch=compute_75,code=sm_75",
+        "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
+        "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_HALF2_OPERATORS__",
+    ]
+    return load(name="miniinfer_marlin_sm75",
+                sources=[str(path / f) for f in ("bindings.cpp", "gemm.cu")],
+                extra_cflags=["-O2"], extra_cuda_cflags=cuda_flags)
 
 
-@lru_cache(maxsize=16)
-def workspace(device, stream):
-    # The worker issues projections sequentially on each CUDA stream. Allocation
-    # on that stream also lets the caching allocator order reuse on eviction.
+def allocate_workspace(device):
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     return (torch.zeros(sms, dtype=torch.int32, device=device),
             torch.empty(sms * 64 * 256, dtype=torch.float32, device=device))
 
 
+@lru_cache(maxsize=16)
+def eager_workspace(device, stream):
+    return allocate_workspace(device)
+
+
 def project(rows, packed, bias):
     weights, zeros, scales = packed
     stream = torch.cuda.current_stream(rows.device)
-    result = backend().project(rows, weights, scales, zeros, *workspace(rows.device, stream.cuda_stream))
+    with torch.cuda.device(rows.device):
+        # A graph can outlive the eager stream cache. Its scratch and barriers
+        # must be owned by its private graph pool for the lifetime of the graph.
+        buffers = (allocate_workspace(rows.device) if torch.cuda.is_current_stream_capturing()
+                   else eager_workspace(rows.device, stream.cuda_stream))
+        result = backend().project(rows, weights, scales, zeros, *buffers)
     if bias is not None:
         result.add_(bias)
     return result

@@ -5,3 +5,5 @@ core/scalar_type.hpp comes from csrc/core in the same revision.
 MiniInfer restricts marlin.cu (gemm.cu) to SM75 W4A16, FP32 accumulation
 and group size 128. bindings.cpp replaces the upstream stable-ABI wrapper.
 Python implements the 16 x 64 repack and group scale/zero permutations.
+The scalar type and launch checks use standard C++ exceptions. No Torch
+stable-ABI symbols or vLLM runtime libraries are required.

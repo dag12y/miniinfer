@@ -30,8 +30,8 @@ def build(owner, harness, output, revision, mode):
     harness_bytes = harness.read_bytes()
     if hashlib.sha256(harness_bytes).hexdigest() != HARNESS_SHA:
         raise ValueError("Expected the untouched competition results/m2/bench.py")
-    if mode == "final":
-        build_final(owner, harness, output, revision)
+    if mode in ("final", "v4"):
+        build_final(owner, harness, output, revision, v4=mode == "v4")
         return
     files = [
         ROOT / "pyproject.toml",
@@ -113,7 +113,7 @@ subprocess.run([py, '-m', 'pip', 'install', '--disable-pip-version-check', '-e',
     print(f"Built {output} for {metadata['id']} ({len(buffer.getvalue())} bytes zipped)")
 
 
-def build_final(owner, harness, output, revision):
+def build_final(owner, harness, output, revision, v4=False):
     """Build the final dual-T4 experiment into the existing private kernel."""
     if revision != MODEL_REVISION:
         raise ValueError("Final qualification requires the pinned FP16 checkpoint")
@@ -148,6 +148,9 @@ def build_final(owner, harness, output, revision):
           ("test_final_gpu", "test_o1_parity", "test_o2_graph_parity", "test_awq_gpu", "test_awq_serving", "test_tp2")),
         ROOT / "pyproject.toml", ROOT / "LICENSE", ROOT / "README.md",
     ]
+    paths.extend(p for p in sorted((ROOT / "src/miniinfer/marlin_sm75").rglob("*")) if p.is_file())
+    if v4:
+        paths.extend((ROOT / "scripts/head_probe.py", ROOT / "tests/test_marlin_layout.py"))
     source_files = {str(path.relative_to(ROOT)): path.read_bytes() for path in paths}
     manifest = {
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
@@ -159,14 +162,26 @@ def build_final(owner, harness, output, revision):
         "harness": {name: hashlib.sha256(raw).hexdigest() for name, raw in harness_files.items()},
         "files": {name: hashlib.sha256(raw).hexdigest() for name, raw in source_files.items()},
     }
+    original_names = tuple(source_files)
+    if v4:
+        stable = "79a840793750c53f7d1208d8e79fad3fcad336e3"
+        if subprocess.check_output(["git", "rev-parse", "stable-t4-654.5"], cwd=ROOT, text=True).strip() != stable:
+            raise ValueError("Stable tag changed")
+        stable_paths = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", stable, "src/miniinfer"],
+                                               cwd=ROOT, text=True).splitlines()
+        for name in stable_paths:
+            data = subprocess.check_output(["git", "show", f"{stable}:{name}"], cwd=ROOT)
+            source_files["stable/" + name] = data
+            manifest["files"]["stable/" + name] = hashlib.sha256(data).hexdigest()
+        manifest["stable_commit"] = stable
     expected_ids = [row["id"] for row in sample_rows]
     if len(set(expected_ids)) != 200 or expected_ids != [row["id"] for row in test_rows]:
         raise ValueError("Sample submission IDs differ from the original test set")
     if manifest["harness"] != FINAL_INPUTS:
         raise ValueError("Qualification inputs differ from the verified dual-T4 run")
-    dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *source_files], cwd=ROOT)
+    dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *original_names], cwd=ROOT)
     if dirty.returncode or any(subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
-                                               cwd=ROOT, capture_output=True).returncode for name in source_files):
+                                               cwd=ROOT, capture_output=True).returncode for name in original_names):
         raise ValueError("Commit the bundled source before recording a qualification revision")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -208,6 +223,9 @@ print('Incremental archive:', '/kaggle/working/miniinfer-final-results.zip')
 
     def cell(source):
         return dict(cell_type="code", execution_count=None, metadata={}, outputs=[], source=source.splitlines(True))
+
+    if v4:
+        run = "import os\nos.environ['MINIINFER_SUITE'] = 'v4'\n" + run
 
     # Preserve setup failures too (including GPU allocation and package resolution).
     from textwrap import indent
@@ -253,6 +271,6 @@ if __name__ == "__main__":
     p.add_argument(
         "--revision", default=MODEL_REVISION, help="HF revision, resolved and recorded before loading"
     )
-    p.add_argument("--mode", choices=("validate", "competition", "matrix", "final"), default="competition")
+    p.add_argument("--mode", choices=("validate", "competition", "matrix", "final", "v4"), default="competition")
     options = p.parse_args()
     build(**vars(options))

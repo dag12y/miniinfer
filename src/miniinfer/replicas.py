@@ -188,7 +188,11 @@ def _work(model_dir, device, config, incoming, outgoing):
             if not engine.has_work:
                 continue
             events = []
-            for event in engine.step():
+            step_started = perf_counter() if worker_timing is not None else 0.0
+            step_events = engine.step()
+            if worker_timing is not None:
+                worker_timing.record("engine_step_wall_ms", (perf_counter() - step_started) * 1000)
+            for event in step_events:
                 decoding = active[event.request_id]
                 decode_started = perf_counter() if worker_timing is not None else 0.0
                 chunk = decoding.event(tokenizer, event.token_id, event.finish_reason, eos_ids)

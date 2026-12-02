@@ -6,8 +6,6 @@ import math
 import os
 from collections import defaultdict, deque
 
-import torch
-
 
 def enabled() -> bool:
     return os.environ.get("MINIINFER_TIMING") == "1"
@@ -29,20 +27,24 @@ class Timings:
         self.samples[name].append(milliseconds)
 
     def cuda_start(self, name: str, device):
+        import torch
+
         if torch.device(device).type != "cuda":
             return None
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record(torch.cuda.current_stream(device))
-        return name, start, end, device
+        return name, start, end, torch.cuda.current_stream(device)
 
     def cuda_end(self, span) -> None:
         if span is None:
             return
-        name, start, end, device = span
-        end.record(torch.cuda.current_stream(device))
+        name, start, end, stream = span
+        end.record(stream)
         if len(self.pending) == self.capacity:
-            self.pending.popleft()
-            self.dropped_cuda_events += 1
+            self._collect_one()
+            if len(self.pending) == self.capacity:
+                self.pending.popleft()
+                self.dropped_cuda_events += 1
         self.pending.append((name, start, end))
 
     def _collect_one(self) -> None:

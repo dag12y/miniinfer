@@ -28,8 +28,14 @@ def test_arm_flags_isolate_each_change():
     ("submission", "awq"),
     ("bad_csv", "awq"),
     ("all_repeats", None),
+    ("v4_component_failure", "control"),
 ])
 def test_candidate_failure_recovers_without_promotion(tmp_path, monkeypatch, failure, expected):
+    v4 = failure == "v4_component_failure"
+    if v4:
+        monkeypatch.setattr(suite, "V4", True)
+        monkeypatch.setattr(suite, "ARMS", {a: suite.STABLE | ({"awq": True} if a.startswith("marlin") else {})
+                          | ({"cuda_graphs": True} if "bucket" in a else {}) for a in suite.V4_ENV})
     model = tmp_path / REVISION
     model.mkdir()
     (model / "config.json").write_text("{}")
@@ -48,6 +54,8 @@ def test_candidate_failure_recovers_without_promotion(tmp_path, monkeypatch, fai
 
     def invoke(stage, arm, base, model, out, env, deadline, suffix):
         seen.append((stage, arm))
+        if v4 and stage in ("awq_correctness", "head_probe"):
+            return {"status": "failed", "error": "injected V4 gate failure"}
         if stage == "awq_download":
             suite.write(out / "awq-model.json", {"snapshot": "/fake-awq"})
         if stage == "reference":
@@ -98,13 +106,19 @@ def test_candidate_failure_recovers_without_promotion(tmp_path, monkeypatch, fai
                                 minutes=120, mirror=None))
     summary = suite.load(out / "summary.json")
     assert summary["recommendation"] == expected
-    assert len(summary["finalists"]) == 4 and summary["finalists"][0] == "control"
+    if v4:
+        assert summary["finalists"] == ["control", "stable", "bucket"]
+        assert all(("screen", arm) not in seen for arm in ("marlin", "marlin_bucket", "pad_head"))
+        assert ("screen", "timing") in seen and ("full", "timing") not in seen
+        assert summary["deployment"] == "control"
+    else:
+        assert len(summary["finalists"]) == 4 and summary["finalists"][0] == "control"
     if expected:
         assert seen.count(("repro", expected)) == 3
         winner = next(row for row in summary["ranked"] if row["arm"] == expected)
         assert winner["repro_statistics"]["output_tok_s"]["sample_stdev"] == 0
         assert (out / "submission.csv").read_bytes() == (out / expected / "submission.csv").read_bytes()
-        assert summary["winning_configuration"]["submission_above_739_8"]
+        assert summary["winning_configuration"]["submission_above_739_8"] == (not v4)
     else:
         assert summary["status"] == "unqualified"
         assert all(stage != "submission" for stage, _ in seen)

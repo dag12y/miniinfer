@@ -234,7 +234,7 @@ def bucket_sweep(model):
     if not widths:
         raise ValueError("Checkpoint context is too short for the graph bucket sweep")
     maximum = max(widths)
-    capacity = maximum + 2
+    capacity = next(w for w in DEFAULT_WIDTH_BUCKETS if w >= maximum + 1)
     prompt = torch.arange(maximum, device=model.device).remainder(model.config.vocab_size).long()[None, :]
     source = model.allocate_cache(1, capacity, decode_kv="view")
     model(prompt, source, torch.tensor([0]), torch.tensor([0]), torch.tensor([maximum]))
@@ -247,6 +247,7 @@ def bucket_sweep(model):
         expected = model(torch.tensor([[token]], device=model.device), expected_cache,
                          torch.tensor([0]), torch.tensor([width]), torch.tensor([1]))
         paired = {}
+        exact_logits = None
         for mode, bucketed in (("exact_unmasked", False), ("bucketed_masked", True)):
             cache = model.allocate_cache(2, capacity, decode_kv="view")
             cache.keys[:, 0:1].copy_(source.keys)
@@ -258,6 +259,8 @@ def bucket_sweep(model):
             if out is None or graphs.failed:
                 raise RuntimeError(f"{mode} graph did not capture/replay at prefix width {width}: {graphs.failed}")
             observed = graphs.last_logits[:1]
+            if not bucketed:
+                exact_logits = observed.clone()
             delta = float((observed.float() - expected.float()).abs().max().item())
             token_mismatches = int((observed.argmax(-1) != expected.argmax(-1)).sum().item())
             def replay():
@@ -271,7 +274,7 @@ def bucket_sweep(model):
                             "replay_upload_latency": _measure(replay),
                             "metrics": graphs.metrics()}
         rows.append({"uniform_prefix_width": width, **paired,
-                     "bucket_vs_exact_delta": paired["bucketed_masked"]["logits_max_abs_delta"],
+                     "bucket_vs_exact_delta": float((observed - exact_logits).abs().max()),
                      "bucket_vs_exact_replay_ratio": (
                          paired["bucketed_masked"]["replay_upload_latency"]["median_ms"] /
                          paired["exact_unmasked"]["replay_upload_latency"]["median_ms"])})

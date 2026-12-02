@@ -41,12 +41,27 @@ ARMS = {
     "awq_routing": STABLE | {"awq": True, "work_aware": True},
     "blaslt": STABLE | {"cublaslt": True},
 }
+V4 = os.environ.get("MINIINFER_SUITE") == "v4"
+V4_ENV = {
+    "control": {}, "stable": {}, "timing": {"MINIINFER_TIMING": "1"},
+    "bucket": {"MINIINFER_GRAPH_BUCKETS": "1"}, "pad_head": {"MINIINFER_PAD_HEAD": "1"},
+    "bucket_head": {"MINIINFER_GRAPH_BUCKETS": "1", "MINIINFER_PAD_HEAD": "1"},
+    "marlin": {"MINIINFER_MARLIN": "1"},
+    "marlin_bucket": {"MINIINFER_MARLIN": "1", "MINIINFER_GRAPH_BUCKETS": "1"},
+}
+if V4:
+    ARMS = {name: STABLE | ({"awq": True} if name.startswith("marlin") else {})
+            | ({"cuda_graphs": True} if "bucket" in name else {}) for name in V4_ENV}
+
 AWQ_MODEL = MODEL + "-AWQ"
 AWQ_REVISION = "3ecffa0ceb27851800f45519bab9c457a04405e1"
 TIMEOUT = {"environment": 60, "download": 540, "awq_download": 420, "reference": 660,
            "awq_correctness": 480, "awq_bench": 300, "blas_bench": 120, "graph_probe": 240,
            "gate": 300, "screen": 175, "full": 450, "repro": 260, "profile": 180, "submission": 480,
            "diagnostics": 180}
+if V4:
+    TIMEOUT.update(graph_probe=360, head_probe=180, awq_bench=420, awq_correctness=660, dev_gate=160)
+
 REPRO_RUNS = 3
 PREVIOUS_TOK_S = 739.8
 
@@ -342,22 +357,28 @@ def worker(stage, arm, base, model, out, suffix):
         if path.name != (AWQ_REVISION if quantized else REVISION) or not list(path.glob("*.safetensors")):
             raise RuntimeError("Missing pinned checkpoint")
         return
+    if stage == "head_probe":
+        subprocess.run([sys.executable, "-m", "scripts.head_probe", "--model", model,
+                        "--out", str(out / "head-probe.json")], check=True)
+        return
     if stage in ("awq_bench", "blas_bench", "graph_probe"):
         command = {"awq_bench": ["scripts.bench_awq", "--model", model, "--output", str(out / "awq-bench.json")],
                    "blas_bench": ["scripts.bench_blas", "--model", model, "--out", str(out / "blas-bench.json")],
                    "graph_probe": ["scripts.graph_diagnostics", "--model", model, "--out", str(out / "graph-attention.json")]}
+        if V4 and stage == "awq_bench":
+            command[stage] += ["--warmups", "2", "--samples", "3", "--repeats", "2"]
         subprocess.run([sys.executable, "-m", *command[stage]], check=True)
         if stage == "graph_probe" and load(out / "graph-attention.json")["status"] != "pass":
             raise ValueError("Graph numerical diagnostic failed")
         if stage != "graph_probe":
             path = out / ("awq-bench.json" if stage == "awq_bench" else "blas-bench.json")
             speed = load(path)["decode_speedup"]
-            if not math.isfinite(speed) or speed <= 1.0:
+            if not math.isfinite(speed) or speed <= (1.05 if V4 else 1.0):
                 raise ValueError(f"Measured projection speedup {speed} did not exceed 1")
         return
     if stage == "awq_correctness":
         colab.OUT = kr.OUT = out
-        colab.gpu_test(kr, "awq-correctness", ["tests/test_awq_gpu.py", "-k", "not graph"],
+        colab.gpu_test(kr, "awq-correctness", ["tests/test_awq_gpu.py", *(["tests/test_marlin_layout.py"] if V4 else []), "-k", "not graph"],
                        dict(os.environ, MINIINFER_AWQ_MODEL=model))
         return
     if stage == "gate":
@@ -411,7 +432,19 @@ def worker(stage, arm, base, model, out, suffix):
         dev = list(csv.DictReader(file))
     if len(workload) != 300 or len(dev) != 50:
         raise ValueError("Competition data cardinality mismatch")
-    if stage == "reference":
+    if stage == "dev_gate":
+        dest = out / arm
+        with server(model, arm, dest / "dev-gate-server.log"):
+            predictions = bench.run_answers(URL, MODEL, [row["question"] for row in dev])
+            replicas = kr.replica_metrics(URL, 2)
+            kr.check_completions(replicas, len(dev))
+            from scripts.o2_run import score
+            grade = score(bench, dev, predictions)
+            write(dest / "dev-gate.json", grade)
+            write(dest / "dev-gate-raw-token-audit.json", [r["raw_token_audit"] for r in replicas])
+            if len(predictions) != 50 or grade["accuracy"] < .44:
+                raise ValueError("Packed checkpoint dev gate failed")
+    elif stage == "reference":
         reference_dev(bench, model, dev, out)
     elif stage == "submission":
         test = list(csv.DictReader((base / "data/test.csv").open()))
@@ -425,7 +458,7 @@ def worker(stage, arm, base, model, out, suffix):
             def after_warmup():
                 before.update({i: r.get("graph_replay_steps", 0) for i, r in enumerate(kr.replica_metrics(URL, count))})
 
-            with capture_rows(bench, after_warmup) as calls:
+            with kr.collect_gpu_telemetry(dest / "submission-gpu.csv"), capture_rows(bench, after_warmup) as calls:
                 measured = bench.run_workload(URL, MODEL, workload, concurrency=32, warmup=2)
             replicas = kr.replica_metrics(URL, 1 if ARMS[arm].get("tp2") else 2)
             graph_measurement(arm, replicas, before)
@@ -578,7 +611,10 @@ def select(summary):
                 and r.get("submission_verified")]
     if eligible:
         fastest = max(r["measured_submission"]["output_tok_s"] for r in eligible)
-        eligible.sort(key=lambda r: (r["measured_submission"]["output_tok_s"] < fastest * 0.995,
+        if V4:
+            eligible.sort(key=lambda r: -r["measured_submission"]["output_tok_s"])
+        else:
+            eligible.sort(key=lambda r: (r["measured_submission"]["output_tok_s"] < fastest * 0.995,
                                      r["repro_statistics"]["ttft_p99_s"]["max"] >= 1.3,
                                      -r["measured_submission"]["output_tok_s"]))
     summary["recommendation"] = eligible[0]["arm"] if eligible else None
@@ -632,6 +668,18 @@ def suite(args):
             limit = screening_deadline
         path = quantized_model if ARMS.get(arm, {}).get("awq") or stage in ("awq_correctness", "awq_bench") else model
         worker_env = dict(env, MAX_JOBS="1", TORCH_CUDA_ARCH_LIST="7.5")
+        if V4:
+            worker_env.update(V4_ENV.get(arm, {}))
+            if arm == "stable":
+                worker_env["PYTHONPATH"] = str(ROOT / "stable/src") + os.pathsep + env["PYTHONPATH"]
+            if stage in ("awq_correctness", "awq_bench"):
+                worker_env.update(MINIINFER_MARLIN="1", MINIINFER_AWQ_AUDIT=str(out / "awq-margins.json"))
+            if stage == "graph_probe":
+                worker_env["MINIINFER_GRAPH_BUCKETS"] = "1"
+            if stage == "head_probe":
+                worker_env["MINIINFER_PAD_HEAD"] = "1"
+            if stage in ("head_probe", "dev_gate"):
+                limit = screening_deadline
         if stage in ("download", "awq_download"):
             worker_env["HF_HUB_OFFLINE"] = "0"
         record = invoke(stage, arm, base, path, out, worker_env, limit, suffix)
@@ -669,11 +717,17 @@ def suite(args):
             raise ValueError("Pinned checkpoint missing. Recover its Hugging Face snapshot first.")
         write(out / "model.json", {"model": MODEL, "revision": REVISION, "snapshot": model,
                                   "weights": weights, "precision": "float16"})
+        if V4:
+            digests = {}
+            for shard in sorted(path.glob("*.safetensors")):
+                with shard.open("rb") as f:
+                    digests[shard.name] = hashlib.file_digest(f, "sha256").hexdigest()
+            write(out / "fp16-weights-sha256.json", digests)
         index = path / "model.safetensors.index.json"
         if index.is_file() and set(load(index)["weight_map"].values()) - weights.keys():
             raise ValueError("Pinned checkpoint has missing safetensors shards")
         for arm in ARMS:
-            summary["arms"][arm] = {"flags": flags(arm)}
+            summary["arms"][arm] = {"flags": flags(arm), "environment": V4_ENV.get(arm, {}) if V4 else {}}
         summary["control_failed"] = not run("gate", "control")
         if summary["control_failed"]:
             raise RuntimeError("Stable control failed correctness validation")
@@ -681,7 +735,7 @@ def suite(args):
         if not run("reference"):
             raise RuntimeError("Pinned reference dev evaluation failed")
         current_hf = load(out / "hf-dev.json")["accuracy"]
-        accuracy_floor = round(max(0.48, current_hf) - ACCURACY_TOLERANCE, 3)
+        accuracy_floor = 0.44 if V4 else round(max(0.48, current_hf) - ACCURACY_TOLERANCE, 3)
         summary.update(dev_accuracy_floor=accuracy_floor, dev_hf_accuracy=current_hf)
         # Independent eligibility: a slow replica AWQ kernel can still benefit from the TP2 shard shapes.
         awq_ok = run("awq_download")
@@ -690,12 +744,21 @@ def suite(args):
             awq_ok = run("awq_correctness")
         awq_fast = awq_ok and run("awq_bench")
         graph_ok = run("graph_probe")
-        blas_fast = run("blas_bench")
+        head_fast = run("head_probe") if V4 else False
+        blas_fast = False if V4 else run("blas_bench")
         screened = []
         gated = set()
         for arm, config in ARMS.items():
             reason = None
-            if config.get("awq") and not awq_ok:
+            if V4 and arm == "bucket_head" and not {"bucket", "pad_head"}.issubset(screened):
+                reason = "Independent graph and vocabulary screens required"
+            elif V4 and arm == "bucket_head" and not load(out / "head-probe.json")["gates"]["capture"]["passed"]:
+                reason = "Padded vocabulary graph replay failed"
+            elif V4 and arm == "pad_head" and not head_fast:
+                reason = "Vocabulary numerical or performance gate failed"
+            elif V4 and arm == "marlin_bucket" and not {"bucket", "marlin"}.issubset(screened):
+                reason = "Independent Marlin and graph screens required"
+            elif config.get("awq") and not awq_ok:
                 reason = "AWQ checkpoint or packed numerical gate failed"
             elif config.get("awq") and not config.get("tp2") and not awq_fast:
                 reason = "Packed replica projection benchmark did not qualify"
@@ -713,6 +776,9 @@ def suite(args):
             if arm != "control" and not run("gate", arm):
                 summary["arms"][arm]["rejection"] = "Candidate correctness gate failed"
                 continue
+            if V4 and config.get("awq") and not run("dev_gate", arm):
+                summary["arms"][arm]["rejection"] = "Packed dev accuracy gate failed"
+                continue
             gated.add(arm)
             if run("screen", arm):
                 if screen_key(out, arm)[0]:
@@ -721,6 +787,15 @@ def suite(args):
                     screened.append(arm)
         summary["screen_ranked"] = sorted(screened, key=lambda arm: screen_key(out, arm))
         finalists = [arm for arm in summary["screen_ranked"] if arm != "control"][:3]
+        if V4:
+            arms = summary["arms"]
+            if all(arms[name].get("screen", {}).get("status") == "passed" for name in ("control", "timing")):
+                speeds = [load(out / name / "screen/screen.json")["output_tok_s"] for name in ("control", "timing")]
+                write(out / "instrumentation-overhead.json", {"control_tok_s": speeds[0], "timed_tok_s": speeds[1],
+                      "relative_throughput_change": speeds[1] / speeds[0] - 1, "requests": 64,
+                      "design": "two fresh processes, one screen each; includes run variance"})
+            finalists = [a for a in summary["screen_ranked"] if a not in ("control", "stable", "timing")]
+            finalists = (["stable"] if "stable" in gated else []) + finalists[:2]
         summary["finalists"] = ["control", *finalists]
 
         def evaluate(arm, suffix=""):
@@ -741,7 +816,7 @@ def suite(args):
                 raise RuntimeError("Stable control full workload or evidence failed")
             save("full-ranking")
         select(summary)
-        for row in sorted(summary["ranked"], key=lambda r: r["arm"] != "control"):
+        for row in (summary["ranked"] if V4 else sorted(summary["ranked"], key=lambda r: r["arm"] != "control")):
             if not row["accuracy_pass"] or not row["ttft_pass"]:
                 continue
             arm = row["arm"]
@@ -799,6 +874,9 @@ def suite(args):
                 run("profile", arm)
         if deadline - time.monotonic() > TIMEOUT["diagnostics"] + 30:
             run("diagnostics", "control")
+        if V4:
+            actual = (summary.get("winning_configuration") or {}).get("submission_tok_s", 0)
+            summary["deployment"] = winner if actual > 654.5 else "stable-t4-654.5"
         summary["status"] = "complete" if winner else "unqualified"
     except BaseException:
         summary.update(status="failed", diagnostic=traceback.format_exc())

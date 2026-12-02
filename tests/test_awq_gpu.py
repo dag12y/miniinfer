@@ -97,6 +97,16 @@ def test_pinned_teacher_forced_logits_kv_and_greedy_engine(snapshot):
     teacher = dense_teacher(snapshot)
     candidate = QwenModel.from_pretrained(snapshot, "cuda", torch.float16,
                                           ModelOptions(awq=True, fused_qkv=True, fused_mlp=True))
+    # Compare concatenated Q/K/V and gate/up against individually loaded teacher weights.
+    probe = torch.randn(12, candidate.config.hidden_size, device="cuda", dtype=torch.float16)
+    ref_layer, packed_layer = teacher.model.layers[0], candidate.model.layers[0]
+    for fused, separate in (
+        (packed_layer.self_attn.qkv_proj, (ref_layer.self_attn.q_proj, ref_layer.self_attn.k_proj,
+                                         ref_layer.self_attn.v_proj)),
+        (packed_layer.mlp.gate_up_proj, (ref_layer.mlp.gate_proj, ref_layer.mlp.up_proj)),
+    ):
+        expected = torch.cat([linear(probe) for linear in separate], dim=-1)
+        torch.testing.assert_close(fused(probe), expected, atol=0.025, rtol=0.01)
     tokenizer = load_tokenizer(snapshot)
     prompts = [prompt_ids(tokenizer, [{"role": "user", "content": question}]) for question in
                ("What is 14 plus 8?", "What is the capital city of France? Answer in one word.")]

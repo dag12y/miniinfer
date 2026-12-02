@@ -16,7 +16,7 @@ def publish(out, summary):
 
     arms = {}
     for arm, status in summary["arms"].items():
-        info = {k: v for k, v in status.items() if k in ("flags", "rejection")}
+        info = {k: v for k, v in status.items() if k in ("flags", "rejection", "environment")}
         info["stages"] = {k: v["status"] for k, v in status.items() if isinstance(v, dict) and "status" in v}
         screen = read(f"{arm}/screen/screen.json")
         if screen:
@@ -30,7 +30,7 @@ def publish(out, summary):
                              for r in full.get("repeats", [])],
                     statistics=full.get("repro_statistics"), submission=full.get("measured_submission"))
     report = {k: summary.get(k) for k in ("status", "stage", "recommendation", "qualification", "diagnostic",
-                                           "dev_accuracy_floor", "winning_configuration", "budget_minutes")}
+                                           "dev_accuracy_floor", "deployment", "winning_configuration", "budget_minutes")}
     report.update(arms=arms, source=read("source.json").get("source_commit"), models={
         "fp16": read("model.json"), "awq": read("awq-model.json")}, environment=read("environment.json"),
         kernel_speedups={name: read(path).get("decode_speedup") for name, path in
@@ -47,9 +47,16 @@ def publish(out, summary):
     winner = report["recommendation"]
     if winner:
         backend = "awq" if "--awq" in arms[winner]["flags"] else "fp16"
-        report["serve_command"] = shlex.join(["python", "-m", "miniinfer.cli", "serve", "--model-dir",
+        overrides = arms[winner].get("environment", {}).copy()
+        if winner == "stable":
+            overrides["PYTHONPATH"] = "stable/src"
+        report["serve_command"] = shlex.join([*(f"{k}={v}" for k,v in overrides.items()), "python", "-m", "miniinfer.cli", "serve", "--model-dir",
             report["models"][backend]["snapshot"], "--model-name", "Qwen/Qwen2.5-1.5B-Instruct",
             "--devices", "cuda:0,cuda:1", *arms[winner]["flags"]])
+    report["stable_fallback"] = {"tag": "stable-t4-654.5", "submission_tok_s": 654.5,
+        "command": "PYTHONPATH=stable/src python -m miniinfer.cli serve --model-dir \"$MODEL_DIR\" "
+                   "--model-name Qwen/Qwen2.5-1.5B-Instruct --devices cuda:0,cuda:1 "
+                   "--decode-kv view --fused-norm --fused-qkv --fused-mlp"}
     write(out / "miniinfer-summary.json", report)
     lines = ["# MiniInfer dual-T4 results", "", f"Status {report['status']} · Stage {report['stage']}",
              "", f"Selected configuration: {winner or 'pending'}", "", report["qualification"], "",
@@ -70,6 +77,10 @@ def publish(out, summary):
                 str((r["output_tok_s"], r["ttft_p99_s"], r["accuracy"], r["pass"])) for r in arm["repeats"])])
     if winner:
         lines.extend(["", "```bash", report["serve_command"], "```"])
+    if report.get("deployment"):
+        lines.extend(["", f"Deployment choice: {report['deployment']}"])
+    if winner and min(p["accuracy"] for p in arms[winner]["full"].values()) == 0.44:
+        lines.extend(["", "Dev accuracy meets the 44% floor with zero margin."])
     for directory in (out, out.parent):
         target = directory / "miniinfer-final-report.md"
         temp = target.with_suffix(".tmp")

@@ -59,7 +59,7 @@ def collect_gpu_telemetry(path):
         poller = subprocess.Popen(
             [
                 "nvidia-smi",
-                "--query-gpu=timestamp,index,utilization.gpu,memory.used",
+                "--query-gpu=timestamp,index,utilization.gpu,memory.used,clocks.sm,clocks.mem,power.draw,temperature.gpu,utilization.memory",
                 "--format=csv",
                 "--loop-ms=1000",
             ],
