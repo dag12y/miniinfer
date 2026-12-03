@@ -11,10 +11,8 @@ import os
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from functools import lru_cache
 from queue import Empty
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -54,40 +52,20 @@ class GenerationEvent:
     finish_reason: str | None = None
 
 
-def _bytelevel_token_decoder(tokenizer):
-    from tokenizers.decoders import ByteLevel
-
-    if not isinstance(getattr(tokenizer, "decoder", None), ByteLevel):
-        return None
-
-    @lru_cache(maxsize=4096)
-    def decode_one(token_id):
-        return tokenizer.decode([token_id], skip_special_tokens=True, clean_up_tokenization_spaces=False)
-
-    return decode_one
-
-
 @dataclass
 class _Decoding:
     token_ids: list[int] = field(default_factory=list)
     text: str = ""
     completion_tokens: int = 0
-    decode_one: Callable[[int], str] | None = None
-    start: int = 0
 
     def event(self, tokenizer, token_id: int | None, finish_reason: str | None, eos_ids):
         if token_id is not None:
             self.completion_tokens += 1
             if token_id not in eos_ids:
                 self.token_ids.append(token_id)
-        ids = self.token_ids[self.start:] if self.decode_one is not None else self.token_ids
-        if self.decode_one is not None and len(ids) == 1:
-            decoded = self.decode_one(ids[0])
-        else:
-            decoded = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-        # A ByteLevel decoder concatenates bytes. After a complete UTF-8 boundary,
-        # later tokens cannot change the text emitted for this segment.
-        complete = self.decode_one is not None and not decoded.endswith("\ufffd")
+        decoded = tokenizer.decode(
+            self.token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
         # A token can end in the middle of a UTF-8 code point. Wait for the
         # following bytes before streaming its replacement character.
         if finish_reason is None:
@@ -95,11 +73,7 @@ class _Decoding:
         if not decoded.startswith(self.text):
             raise RuntimeError("Tokenizer rewrote text already sent to the client")
         delta = decoded[len(self.text) :]
-        if complete:
-            self.start = len(self.token_ids)
-            self.text = ""
-        else:
-            self.text = decoded
+        self.text = decoded
         return GenerationEvent(delta, self.completion_tokens, finish_reason)
 
 
@@ -130,8 +104,6 @@ def _work(model_dir, device, config, incoming, outgoing):
 
         torch_device = torch.device(device[0] if config.tp2 else device)
         tokenizer = load_tokenizer(model_dir)
-        decode_one = (_bytelevel_token_decoder(tokenizer)
-                      if os.environ.get("MINIINFER_INCREMENTAL_DETOKENIZE") == "1" else None)
         eos_ids = stop_ids(model_dir, tokenizer)
         if config.tp2:
             from .tensor_parallel import coordinated
@@ -208,7 +180,7 @@ def _work(model_dir, device, config, incoming, outgoing):
                     except ValueError as exc:
                         send(("rejected", request_id, str(exc)))
                         continue
-                    active[request_id] = _Decoding(decode_one=decode_one)
+                    active[request_id] = _Decoding()
                     if audit is not None:
                         audit_inputs[request_id] = (_token_digest(tokens), payload.max_new_tokens)
                     send(("accepted", request_id, len(tokens)))

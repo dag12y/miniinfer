@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from .awq import AWQLinear, validate_awq_config
 from .paged import PagedBatch, PagedKV
+from .partition_attention import PartitionMask
 
 _MAX_MASKED_ATTENTION_SCORES = 16 * 1024 * 1024
 _MAX_CAUSAL_ATTENTION_SCORES = 64 * 1024 * 1024
@@ -135,6 +136,7 @@ class _AttentionLayout:
     paged: PagedBatch | None
     runs: tuple[tuple[slice, slice], ...]
     direct_write: bool
+    grouped_prefill: bool
 
 
 class _RMSNorm(nn.Module):
@@ -168,6 +170,8 @@ class _Attention(nn.Module):
         self.query_width = config.num_attention_heads * self.head_dim
         self.kv_width = config.num_key_value_heads * self.head_dim
         self.fused_qkv = fused_qkv
+        self.split_decode_max_rows = int(os.getenv("MINIINFER_SPLIT_DECODE_MAX_ROWS", "0"))
+        self.fused_rope_kv = os.getenv("MINIINFER_FUSED_ROPE_KV") == "1" and self.head_dim == 128
         if fused_qkv:
             # One packed projection keeps the checkpoint layout: query rows first,
             # then key, then value. Loading writes each source tensor into its slice.
@@ -251,6 +255,14 @@ class _Attention(nn.Module):
             )
             return self.o_proj(attended.reshape(batch, 1, -1))
 
+        if layout.grouped_prefill:
+            # Each group shares its KV head. Stack group-major query sequences
+            # vertically, preserving the same per-token mask for each group.
+            folded = queries.reshape(batch, active_keys.size(1), self.groups * width, self.head_dim)
+            attended = F.scaled_dot_product_attention(folded, active_keys, active_values, attn_mask=layout.mask)
+            attended = attended.reshape_as(queries)
+            return self.o_proj(attended.transpose(1, 2).reshape(batch, width, -1))
+
         if self.groups > 1:
             active_keys = active_keys.repeat_interleave(self.groups, dim=1)
             active_values = active_values.repeat_interleave(self.groups, dim=1)
@@ -291,15 +303,33 @@ class _Attention(nn.Module):
         """
         batch = hidden.shape[0]
         queries, new_keys, new_values = self.project(hidden)
-        queries = _apply_rope(queries.reshape(batch, 1, -1, self.head_dim), cos, sin)
-        new_keys = _apply_rope(new_keys.reshape(batch, 1, -1, self.head_dim), cos, sin)
-        new_values = new_values.reshape(batch, 1, -1, self.head_dim)
-        keys[slots, :, positions] = new_keys[:, 0]
-        values[slots, :, positions] = new_values[:, 0]
+        if (self.fused_rope_kv and queries.is_cuda and queries.dtype == torch.float16
+                and keys.stride(-1) == 1 and keys.stride(-2) == 128
+                and keys.stride() == values.stride() and slots.is_contiguous()
+                and positions.is_contiguous()):
+            from miniinfer.rope_kv import rotate_append
+
+            queries = rotate_append(queries, new_keys, new_values, cos, sin, keys, values, slots, positions)
+        else:
+            queries = _apply_rope(queries.reshape(batch, 1, -1, self.head_dim), cos, sin)
+            new_keys = _apply_rope(new_keys.reshape(batch, 1, -1, self.head_dim), cos, sin)
+            new_values = new_values.reshape(batch, 1, -1, self.head_dim)
+            keys[slots, :, positions] = new_keys[:, 0]
+            values[slots, :, positions] = new_values[:, 0]
         grouped = queries.transpose(1, 2).reshape(batch, -1, self.groups, self.head_dim)
-        attended = F.scaled_dot_product_attention(
-            grouped, keys[:, :, :width], values[:, :, :width], attn_mask=mask
-        )
+        if isinstance(mask, PartitionMask):
+            attended = mask.attend(grouped, keys, values)
+        elif (batch <= self.split_decode_max_rows and grouped.is_cuda and grouped.dtype == torch.float16
+                and grouped.shape[1:] == (2, 6, 128) and grouped.is_contiguous()
+                and keys.stride() == values.stride() and keys.stride()[-2:] == (128, 1)
+                and positions.is_contiguous()):
+            from miniinfer.split_decode import split_decode
+
+            attended = split_decode(grouped, keys, values, positions, width)
+        else:
+            attended = F.scaled_dot_product_attention(
+                grouped, keys[:, :, :width], values[:, :, :width], attn_mask=mask
+            )
         return self.o_proj(attended.reshape(batch, 1, -1))
 
 
@@ -394,6 +424,11 @@ class QwenModel(nn.Module):
 
     def __init__(self, config: ModelConfig, options: ModelOptions | None = None):
         super().__init__()
+        self.grouped_prefill = os.getenv("MINIINFER_GROUPED_PREFILL") == "1"
+        self.decode_partition = int(os.getenv("MINIINFER_DECODE_PARTITION", "0"))
+        if self.decode_partition and (self.decode_partition < 8 or self.decode_partition % 8):
+            raise ValueError("MINIINFER_DECODE_PARTITION must be zero or a positive multiple of eight")
+
         self.config = config
         self.options = options or ModelOptions(pad_head=os.getenv("MINIINFER_PAD_HEAD") == "1")
         self.model = _Decoder(config, self.options)
@@ -621,7 +656,16 @@ class QwenModel(nn.Module):
         # A boolean mask keeps the same convention as the eager path and lets
         # SDPA reach its fused attention kernel instead of its math fallback.
         mask = None
-        if not unmasked:
+        part = self.decode_partition
+        if (part and width > part and width % part == 0 and tokens.is_cuda
+                and self.config.head_dim == 128 and torch.backends.cuda.mem_efficient_sdp_enabled()
+                and cache.keys.dtype == torch.float16 and cache.keys[0].is_contiguous()
+                and cache.values[0].is_contiguous()
+                and torch.cuda.get_device_capability(self.device) == (7, 5)):
+            mask = PartitionMask(self.column_index(width), positions, cache.keys.shape[2],
+                                 self.config.num_attention_heads // self.config.num_key_value_heads,
+                                 part, cache.keys.dtype)
+        elif not unmasked:
             columns = self.column_index(width)
             mask = (columns[None, :] <= positions[:, None])[:, None, None, :]
         cos, sin = self._rope_at(positions[:, None])
@@ -747,6 +791,10 @@ class QwenModel(nn.Module):
         query_block_size = max(1, score_limit // scores_per_query)
         if not (causal or uniform_decode) and query_block_size >= width:
             mask = torch.arange(prefix_width, device=device) <= device_positions[:, None, :, None]
+        groups = self.config.num_attention_heads // self.config.num_key_value_heads
+        grouped_prefill = self.grouped_prefill and groups > 1 and width > 1 and mask is not None
+        if grouped_prefill:
+            mask = mask.repeat(1, 1, groups, 1)
         layout = _AttentionLayout(
             slots=device_slots,
             write_slots=write_slots,
@@ -761,6 +809,7 @@ class QwenModel(nn.Module):
             paged=paged,
             runs=runs,
             direct_write=direct_write,
+            grouped_prefill=grouped_prefill,
         )
 
         input_ids = input_ids.to(device, non_blocking=True)
